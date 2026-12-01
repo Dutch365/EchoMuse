@@ -448,7 +448,8 @@ def test_the_stream_holds_ha_vad_and_sends_gain():
     sent = ast.unparse(turn)
     assert "VoiceAssistantAudioSettings" in sent
     assert "auto_gain=31" in sent
-    assert "volume_multiplier=2.0" in sent
+    assert "volume_multiplier=1.0" in sent
+    assert "volume_multiplier=2.0" not in sent
 
 
 def test_apply_listen_copies_seconds():

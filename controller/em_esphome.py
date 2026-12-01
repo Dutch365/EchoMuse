@@ -1435,11 +1435,9 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             # AssistSatelliteError("No wake word phrase provided") and ends the
             # run within milliseconds. Every turn worked, and the one flow that
             # asks the device to prove it heard a wake word could never finish.
-            # auto_gain is ESPHome's target in dBFS (31 is the documented
-            # setting). volume_multiplier is linear gain on top of it, so HA's
-            # segmenter scores a quiet Dot above 0.5 instead of spending its
-            # 0.7s silence budget on the gaps between words. noise suppression
-            # stays at the protobuf default: this is level, not a denoiser.
+            # audio_settings apply from HA 2026.12 (core#190096); 2026.11 and
+            # earlier ignored them. auto_gain=31 is ESPHome's dBFS target;
+            # volume_multiplier=1.0 is the default (unchanged mic), per #1287.
             self._send_one(api_pb2.VoiceAssistantRequest(
                 start=True,
                 conversation_id=self._conversation_id,
@@ -1447,7 +1445,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 wake_word_phrase=wake_word_phrase,
                 audio_settings=api_pb2.VoiceAssistantAudioSettings(
                     auto_gain=31,
-                    volume_multiplier=2.0,
+                    volume_multiplier=1.0,
                 ),
             ))
 
