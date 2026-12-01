@@ -447,7 +447,8 @@ def test_the_stream_holds_ha_vad_and_sends_gain():
     _, turn = find_def("run_esphome_voice_turn")
     sent = ast.unparse(turn)
     assert "VoiceAssistantAudioSettings" in sent
-    assert "auto_gain=31" in sent
+    assert "auto_gain=0" in sent
+    assert "auto_gain=31" not in sent
     assert "volume_multiplier=1.0" in sent
     assert "volume_multiplier=2.0" not in sent
 
