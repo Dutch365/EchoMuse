@@ -156,7 +156,7 @@ def test_parse_wake():
     assert ev == {"session": 3, "score": 0.8, "threshold": 0.5, "age_ms": 120,
                   "floor": 0.002, "barge": True, "arrived": 5.0,
                   "captured_mono": None, "level": None, "peak": None,
-                  "preroll": None}
+                  "preroll": None, "model": None}
 
 
 def test_parse_wake_carries_the_wake_level():

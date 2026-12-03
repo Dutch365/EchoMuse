@@ -35,6 +35,8 @@ SECTIONS: dict[str, dict] = {
             "bargeInEnabled", "bargeInThreshold", "wakeArbitrationMs",
             "owwOnDevice", "wakeSound", "wakeSoundLevel",
             "wakeClipCapture", "wakeClipMinScore",
+            # HV-63: personal wake phrases scored beside owwModel.
+            "owwExtraModels",
         ],
     },
     "microphones": {

@@ -132,7 +132,7 @@ Echo → controller, `/control`:
 | `type` | Fields | Meaning |
 |--------|--------|---------|
 | `listen_state` | `state` (`local`/`stream`/`degraded`), `reason?` | Sent on every change and after every `ack` |
-| `oww_wake` | `score`, `threshold`, `ageMs`, **`session`**, **`floor`**, **`barge`**, `preRoll?` | A local wake opened session `session`. `ageMs` is how long ago the wake word's last frame was **captured**. `floor` is the Echo's noise floor (RMS). `barge` is true when the speaker was playing. `preRoll` is one clip of the audio that crossed, sent only when the controller announced `wake_preroll` |
+| `oww_wake` | `score`, `threshold`, `ageMs`, **`session`**, **`floor`**, **`barge`**, `preRoll?`, `model?` | A local wake opened session `session`. `ageMs` is how long ago the wake word's last frame was **captured**. `floor` is the Echo's noise floor (RMS). `barge` is true when the speaker was playing. `preRoll` is one clip of the audio that crossed, sent only when the controller announced `wake_preroll`. `model` is the classifier that crossed; absent is `owwModel` (see *Personal wake phrases*) |
 | `listen_end` | `session`, `reason` | The Echo closed a session on its own (`ack_timeout`, `max_open`, `muted`, `link`) |
 
 Controller → Echo, `/control`:
@@ -223,6 +223,46 @@ The Echo scores against:
 With barge-in off, a wake heard while a reply plays is still reported and the
 controller declines it (`listen_close`), so the rule lives in one place.
 
+## Personal wake phrases
+
+An Echo can listen for more than its wake word (HV-63). `owwExtraModels` lists
+up to four more classifiers, each with its own threshold; the Echo scores them
+on the same audio features as its wake word, so each costs one small model run
+per 80 ms frame rather than a second pipeline. A list that is empty, the
+default, is an Echo exactly as before.
+
+Nothing about privacy changes: the Echo still sends nothing until one of its
+own classifiers crosses its bar. A crossing from any of them opens a session
+the same way, with the same device limits. **A personal phrase's wake also
+sends its session's audio from the crossing until it is accepted or closed**,
+like any wake; what differs is what the controller does with it.
+
+An extra marked `personal` belongs to one person. Its wake is answered only
+when the second-stage check (`WAKE_VERIFY_URL`) accepts it **and** says that
+person said it (`person_ok`). The check waits up to
+`WAKE_VERIFY_PERSONAL_TIMEOUT_MS` (1.5 s, inside the 3 s ack clock) because it
+identifies the voice on the pre-roll. Everything else rejects the wake: a
+timeout, an error, a bad answer, a wake with no pre-roll, and no checker
+configured at all. The house wake word keeps its own timeout and its
+`WAKE_VERIFY_ON_ERROR`.
+
+A rejected personal wake is silent. The controller closes the session
+(`listen_close` `rejected`) and sends nothing else: no `listen_ack`, so no
+wake sound; no ring, because the Echo draws none at a personal phrase's
+crossing and the controller lights it only after accepting; no Home Assistant
+turn. Music is not ducked for it either. An accepted one is acked, and then
+looks and sounds like any wake.
+
+A personal phrase never barges in. Heard while a reply is still in the
+classifier's window, the Echo reports it only as a shadow crossing; heard
+during a turn's thinking phase, the controller declines it. Barge-in is the
+house wake word's alone. A personal phrase without a session (an Echo
+streaming to the controller) is ignored: those phrases are scored only on the
+Echo.
+
+The phrase that fired is what Home Assistant receives as `wake_word_phrase`,
+and the turn records the model that fired, never the Echo's configured one.
+
 ## Arbitration
 
 First to **hear** wins, not first to arrive. Each claim carries the time its
@@ -301,6 +341,15 @@ the first.
 
 The wake log line reports, for a controller-scored wake, how long after
 arrival it was scored and how long its frame spent in transit.
+
+**Each phrase is its own contest.** A personal phrase is arbitrated only
+against wakes of the same phrase, by score relative to each Echo's threshold
+for it, so a "Hey Leo" in one room never cancels a personal phrase in another
+and the reverse. A personal contest also leaves the house word's loser
+cool-down alone. On one Echo, two classifiers crossing on the same 80 ms frame
+are one wake, won by the higher score relative to its own bar; the refractory
+period after a crossing is shared, so one utterance is one wake whichever
+classifier heard it, and a crossing inside the open session is words.
 
 ## What each mode costs and loses
 

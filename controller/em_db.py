@@ -53,6 +53,7 @@ DEFAULT_DEVICE_CONFIG = {
     # UNDER stored config and changing this line alone would silently switch
     # every existing fleet.
     "owwOnDevice":      "on",
+    "owwExtraModels":   [],         # HV-63, em_multiwake; [] = one wake word
     # wakeSound: a rising two-tone on the wake word (#120). Off by default,
     # since it interrupts "<wakeword>, do this"; an accessibility option
     # first, because the ring is the only other sign the Echo is listening.
@@ -61,8 +62,7 @@ DEFAULT_DEVICE_CONFIG = {
     # Physical-button volume preview (#637). On by default, matching Alexa's
     # familiar feedback and giving a useful level reference while idle.
     "volumeButtonSound": True,
-    # Wake training samples are opt-in; candidates and triggers are saved for admin review.
-    "wakeClipCapture":  False,
+    "wakeClipCapture":  False,      # opt-in; saved for admin review
     "wakeClipMinScore": 0.20,
     "adcDigitalGain":   88,
     "adcMicpga":        40,

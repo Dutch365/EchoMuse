@@ -421,6 +421,12 @@ func (i *Inferer) Classify(feats []float32) (float32, error) {
 // buffer before returning, so no C allocation outlives this function and the
 // steady state does not allocate.
 func (i *Inferer) run(m *model, in []float32, shape []C.int64_t) ([]float32, error) {
+	return runModel(m, in, shape)
+}
+
+// runModel is run without an Inferer, for a session loaded on its own
+// (ClassifierSession).
+func runModel(m *model, in []float32, shape []C.int64_t) ([]float32, error) {
 	var (
 		outPtr *C.float
 		outN   C.size_t

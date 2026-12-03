@@ -78,6 +78,7 @@ import numpy as np
 from zeroconf.asyncio import AsyncZeroconf
 from zeroconf import ServiceInfo
 
+import em_multiwake
 import em_arbiter
 import em_boards
 import em_state
@@ -3213,8 +3214,8 @@ async def trigger_voice_turn(
     # into None. Keyed on the trigger label rather than on whether a model is
     # configured, because a model is always configured; what varies is whether
     # it fired. Covers "wakeword(0.522)" and the on-device "wakeword-dev(…)".
-    wake_word_phrase = (
-        satellite.oww_model_info.name
+    wake_word_phrase = (  # the phrase that FIRED (HV-63), else the advertised one
+        em_multiwake.ha_phrase(wake_info, satellite.oww_model_info.name)
         if trigger_label.startswith("wakeword") else ""
     )
 

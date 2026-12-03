@@ -22,6 +22,7 @@ import em_config_types
 import em_db as db
 import em_esphome
 import em_events
+import em_multiwake
 import em_oww_assets
 import em_ota
 import em_shadow
@@ -70,10 +71,19 @@ def wanted_models(device_id: str) -> list[str]:
     The configured one is pinned and therefore first. Nothing else is added:
     extra slots exist so that models a user has already installed survive a
     switch, not so the controller can push models nobody asked for.
+
+    The extra phrases the device is configured for (owwExtraModels, HV-63)
+    follow it. Every model listed here is desired, so plan_sync never evicts
+    it: a nightly candidate filling the leftover slots cannot push out a
+    personal phrase that is in use.
     """
     cfg = db.get_effective_device_config(device_id) or {}
     model = (cfg.get("owwModel") or "").strip()
-    return [model] if model else []
+    out = [model] if model else []
+    for x in em_multiwake.extras_of(cfg):
+        if x["model"] not in out:
+            out.append(x["model"])
+    return out
 
 
 def hold_back_model(live, effective: dict):
@@ -179,7 +189,8 @@ async def install_then_switch(device_id: str, model: str) -> None:
                  f"— dropping the switch to {model}")
         return
 
-    await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
+    await live.send_control({"type": "config", **em_multiwake.prepare_push(
+        device_id, live, em_config_types.well_typed(device_id, effective))})
     live.oww_model = model
     await em_esphome.update_oww_model(device_id, model)
     await em_events.push_log(
@@ -189,7 +200,7 @@ async def install_then_switch(device_id: str, model: str) -> None:
     log.info(f"[api] [{device_id}] wake word switched to {model} after install")
 
 
-async def push_config(device_id: str, live) -> None:
+async def push_config(device_id: str, live, catch_up: bool = True) -> None:
     """
     Re-send the device its effective config, which is what makes it rebuild
     its scorer from what is now installed. The dashboard's install said
@@ -200,7 +211,39 @@ async def push_config(device_id: str, live) -> None:
     effective = await loop.run_in_executor(
         None, db.get_effective_device_config, device_id
     )
-    await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
+    await live.send_control({"type": "config", **em_multiwake.prepare_push(
+        device_id, live, em_config_types.well_typed(device_id, effective), catch_up=catch_up)})
+
+
+async def install_extras_then_push(device_id: str, held: list[str]) -> None:
+    """
+    Install the extra phrases a device was not sent, then send them.
+
+    The extras' install-before-switch (HV-63): a config lists an extra only
+    once the device holds its classifier at the controller's md5
+    (em_multiwake.hold_extras). Started when a push had to hold some back.
+    The sync installs everything wanted_models names, idempotently; the
+    device keeps every wake word it already had meanwhile. A failure leaves
+    the held phrases off and says so; the next connect's reconcile retries.
+    """
+    live = em_state.devices.get(device_id)
+    if live is None:
+        return
+    try:
+        result = await sync(live, device_id)
+    except Exception as e:
+        result = {"ok": False, "error": str(e)}
+    live = em_state.devices.get(device_id)
+    if live is None:
+        return
+    if not result.get("ok"):
+        log.warning(f"[api] [{device_id}] extra wake word(s) {', '.join(held)} not "
+                    f"installed ({result.get('error')}) — the device keeps its other wake words")
+        await em_events.push_log(
+            device_id, "warn", "controller",
+            f"Extra wake word(s) {', '.join(held)} not installed ({result.get('error')})")
+        return
+    await push_config(device_id, live, catch_up=False)
 
 
 async def reconcile(device_id: str, live) -> bool:
@@ -254,10 +297,16 @@ async def reconcile(device_id: str, live) -> bool:
                  f"({e}) — leaving it as configured")
         return False
 
+    em_multiwake.note_inventory(device_id, desired, state["installed"])
     missing = em_oww_assets.missing_selected_classifier(desired, state["installed"])
     gaps = em_oww_assets.missing_assets(desired, state["installed"])
     action = em_oww_assets.reconcile_action(mode_off, missing, gaps)
     if action == "none":
+        # Offline catch-up for the extras (HV-63): a device that connected
+        # with an extra held back (not yet known to be on it) is sent the
+        # list now that the listing proves it is.
+        if em_multiwake.would_change(device_id, effective):
+            await push_config(device_id, live, catch_up=False)
         return True
 
     # The mode is never changed here: a device missing its model keeps it,
@@ -307,8 +356,10 @@ async def reconcile(device_id: str, live) -> bool:
     # embedding model, which a running scorer otherwise only picks up at the
     # next restart (#893).
     stream_arrived = em_oww_assets.STREAM_NAME in (result.get("pushed") or [])
-    if action == "deaf" or stream_arrived:
-        await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
+    extras_ready = em_multiwake.would_change(device_id, effective)
+    if action == "deaf" or stream_arrived or extras_ready:
+        await live.send_control({"type": "config", **em_multiwake.prepare_push(
+            device_id, live, em_config_types.well_typed(device_id, effective), catch_up=False)})
     if action == "deaf":
         await em_events.push_log(
             device_id, "info", "controller",
@@ -378,6 +429,8 @@ async def _sync_locked(live, device_id: str, progress=None) -> dict:
         return {"ok": False, "error": plan.blocked}
 
     if plan.is_noop:
+        em_multiwake.note_present(device_id, [a.name[: -len(".onnx")] for a in desired
+                                              if a.kind == "classifier"])
         await say("info", "already up to date")
         return {"ok": True, "pushed": [], "pruned": [], "problems": problems}
 
@@ -417,6 +470,10 @@ async def _sync_locked(live, device_id: str, progress=None) -> dict:
             return {"ok": False, "error": f"{asset.name}: md5 mismatch"}
         pushed.append(asset.name)
 
+    # Every desired classifier is now on the device at its md5: kept ones
+    # matched, pushed ones verified above.
+    em_multiwake.note_present(device_id, [a.name[: -len(".onnx")] for a in desired
+                                          if a.kind == "classifier"])
     for name in plan.prune:
         await em_shell.run(live, f"rm -f {em_oww_assets.device_path(name)}")
     if plan.prune:

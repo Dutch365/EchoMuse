@@ -35,6 +35,9 @@ FLOAT = "a number"
 BOOL = "true or false"
 STR = "a string"
 FLOAT_LIST = "a list of numbers"
+# owwExtraModels (HV-63): at most four {"model": non-empty string, "threshold":
+# a number in (0, 1], "personal": true or false}, the firmware's ExtraWakeModel.
+EXTRA_MODELS = "a list of up to 4 {model, threshold, personal}"
 
 KINDS: dict[str, str] = {
     # Decoded by the device (device/internal/config ConfigMessage).
@@ -52,6 +55,7 @@ KINDS: dict[str, str] = {
     "owwThreshold": FLOAT,
     "owwModel": STR,
     "owwOnDevice": STR,
+    "owwExtraModels": EXTRA_MODELS,
     "bargeInEnabled": BOOL,
     "bargeInThreshold": FLOAT,
     "duckDb": FLOAT,
@@ -110,7 +114,25 @@ def fits(kind: str, value) -> bool:
         return isinstance(value, str)
     if kind == FLOAT_LIST:
         return isinstance(value, list) and all(_number(x) for x in value)
+    if kind == EXTRA_MODELS:
+        return (isinstance(value, list) and len(value) <= MAX_EXTRA_MODELS
+                and all(extra_model_fits(x) for x in value))
     raise ValueError(f"unknown kind: {kind}")
+
+
+MAX_EXTRA_MODELS = 4  # the firmware's shadow.MaxExtras
+
+
+def extra_model_fits(item) -> bool:
+    """One owwExtraModels entry as the firmware decodes it (ExtraWakeModel):
+    a decode error drops the whole push, so each field is held to its Go type,
+    and the threshold to the range the device will score with."""
+    if not isinstance(item, dict):
+        return False
+    model, thr, personal = item.get("model"), item.get("threshold"), item.get("personal")
+    return (isinstance(model, str) and bool(model.strip())
+            and _number(thr) and 0 < thr <= 1
+            and isinstance(personal, bool))
 
 
 def invalid_keys(config: dict) -> list[str]:

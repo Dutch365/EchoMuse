@@ -127,6 +127,7 @@ below (`capabilities()` in `control.go`):
 | `pairing` | always | Asks to pair itself when its owner holds the action button 7 s while it has no controller link or one over plain (5 s, on any link, before v2.19.0; an Echo on wss is already paired, and its hold reaches HA as a long press): a `pair_request` every 5 s on a live link, or otherwise registers with `"pairing": true` on every dial for the 2-minute window, falling back to plain (without its token) when wss cannot connect. The window closes early once new credentials land, so the redial they cause does not ask again. Without it the controller offers the admin a **Pair** action instead, since the device cannot ask |
 | `ble_connect` | always | Can hold Bluetooth LE connections for the controller and speak GATT over them (#656): up to three links, requests and results as `0x08` frames on `/data`. Acts only while `bleProxyEnabled` and `bleProxyConnections` are both on, and only against a controller announcing `ble_connect` back |
 | `wake_preroll` | always | Keeps about 1.5s of wake-stream audio in memory and can attach it to `oww_wake` as `preRoll`. Sends it only when the controller's `ack` carries `wake_preroll` too. The ring never leaves the device before a wake, and a session still starts after the crossing |
+| `oww_extras` | always | Scores the classifiers in `owwExtraModels` (at most 4) beside `owwModel`, on the same mel+embedding stream, each against its own threshold, and names the classifier that won on `oww_wake` as `model` (HV-63). An extra never uses the barge-in bar and never barges in; a `personal` one draws no ring and ducks no music at its crossing. The controller installs extra classifiers only for a device announcing it; older firmware ignores the key and sends no `model` |
 
 **`aec_hw_ref` is a capability with a runtime companion, and both are needed.**
 The capability says the firmware knows *how* to use a hardware echo reference.
@@ -178,12 +179,12 @@ absent optional fields take prior/default behaviour.
 | `button` | `clickType`, `down`, `heldMs`, `muted`, `button.type` | Button press/release; `heldMs` only if `button_hold` |
 | `mute_state` | `muted` | Mute toggled (mute is device-sovereign — see `device/CLAUDE.md`) |
 | `volume_state` | `level` | Volume changed; controller persists it as `startupVolume` |
-| `oww_shadow_cross` | score/threshold/age fields | Shadow-mode wake crossing (report only) |
-| `oww_wake` | `score`, `threshold`, `ageMs`, `capturedMono`; `level`, `peak` when the crossing frame is still buffered; `preRoll` when the controller announced `wake_preroll` and the crossing frame is still in the device ring; under private listening also `session`, `floor`, `barge` | On-device trigger fired (`owwOnDevice=on`). With `session` it opened a private-listening session whose audio follows as `0x07` ([listening.md](listening.md)); without, it lands in `Device.pending_wake` and the continuous stream carries the audio. `preRoll` is raw 16 kHz mono `S16_LE`, JSON base64, about 1.52s ending at the crossing frame (19 × 80ms). It is the wake word, which the session does not contain. Absent on older firmware and whenever the controller did not announce `wake_preroll`. Longer than 2s, odd-length, or not decodable is ignored and the wake still stands. `level`/`peak` are the wake word's loudness in dBFS with `micGainDb` removed, over the 2.0s ending at the crossing frame (definition: `controller/em_wakelevel.py`); logged, not acted on |
+| `oww_shadow_cross` | score/threshold/age fields; `model` when an extra classifier crossed | Shadow-mode wake crossing (report only). Also sent for a crossing that does not become a wake (muted, wake word off, an extra over a reply) |
+| `oww_wake` | `score`, `threshold`, `ageMs`, `capturedMono`; `model` (`oww_extras` firmware); `level`, `peak` when the crossing frame is still buffered; `preRoll` when the controller announced `wake_preroll` and the crossing frame is still in the device ring; under private listening also `session`, `floor`, `barge` | On-device trigger fired (`owwOnDevice=on`). With `session` it opened a private-listening session whose audio follows as `0x07` ([listening.md](listening.md)); without, it lands in `Device.pending_wake` and the continuous stream carries the audio. `preRoll` is raw 16 kHz mono `S16_LE`, JSON base64, about 1.52s ending at the crossing frame (19 × 80ms). It is the wake word, which the session does not contain. Absent on older firmware and whenever the controller did not announce `wake_preroll`. Longer than 2s, odd-length, or not decodable is ignored and the wake still stands. `level`/`peak` are the wake word's loudness in dBFS with `micGainDb` removed, over the 2.0s ending at the crossing frame (definition: `controller/em_wakelevel.py`); logged, not acted on. `model` is the stem of the classifier that won the crossing, `owwModel`'s or one of `owwExtraModels`; `threshold` is then that classifier's own bar. Absent means the primary. When two cross on one frame the winner is the higher score relative to its own bar. The controller closes a wake from a model it did not push (`unknown_model`), declines an extra's wake during a turn (`busy`), and ignores an extra's wake with no session |
 | `listen_state` | `state` (`local`/`stream`/`degraded`), `reason?` | What the device is doing with its wake stream. Sent on every change and after every `ack` |
 | `listen_end` | `session`, `reason` | The device closed a session itself (`ack_timeout`, `max_open`, `muted`, `link`, `stopped`) |
 | `ambient_light` | `lux` | Light reading, sent on a real change (only if `ambient_light`); the ~30s `stats` report carries it as `ambientLux` |
-| `stats` | hardware and link telemetry (`internal/client/stats.go`, `DeviceStats`) | Every ~30s, plus once on connect. Every field is optional and absence means **not measured**, never zero. `tcpUpRetrans` is the device's own TCP retransmits across its planes since the last report, `tcpUpSegs` the segments sent where the kernel counts them (FireOS 5's 3.18 does not); `ble` carries the scanner's counters, including `yields`/`yieldedMs` for time the scan stood aside for the link |
+| `stats` | hardware and link telemetry (`internal/client/stats.go`, `DeviceStats`) | Every ~30s, plus once on connect. Every field is optional and absence means **not measured**, never zero. `owwShadow` (present while the device scores) carries the window's counters; `featureUsAvg`/`featureUsMax` are the shared mel+embedding stages per scored frame in µs, and `classifiers` is one entry per head, primary first (`model`, `primary`, `personal`, `threshold`, `frames`, `crossings` won, `maxScore`, `classifyUsAvg`, `classifyUsMax`, `errors`) — the per-phrase CPU cost (HV-63). `tcpUpRetrans` is the device's own TCP retransmits across its planes since the last report, `tcpUpSegs` the segments sent where the kernel counts them (FireOS 5's 3.18 does not); `ble` carries the scanner's counters, including `yields`/`yieldedMs` for time the scan stood aside for the link |
 | `ble_adverts` | `adverts[]` | Batch from the passive BLE scanner. **Legacy path** — send these on `/data` as `0x06` whenever the controller announced `ble_adverts_data`, and use this message only when it did not (#404) |
 | `wifi_scan_result` | `networks[]` of `{ssid, ssid_hex, signal}`, or `error` | Answer to `wifi_scan` |
 | `wifi_result` | `ok`, `ssid`, `error?` | Outcome of a `wifi_change`, re-sent until `wifi_commit` |
@@ -378,7 +379,7 @@ The canonical field set (repo-root `CLAUDE.md`, "Device config push"):
 
 ```
 vadThreshold, vadSpeechMs, vadSilenceMs,
-owwThreshold, owwModel, owwSpeexNs, owwOnDevice,
+owwThreshold, owwModel, owwSpeexNs, owwOnDevice, owwExtraModels,
 adcDigitalGain, adcMicpga, micGainDb,
 startupVolume,
 beamAngle, beamformingEnabled,
@@ -395,6 +396,12 @@ buttonSingleTapEvent, buttonMultiTapMs,
 owwOnDevice, saveUtterances, streamReply,
 wakeSound, wakeSoundLevel, volumeButtonSound
 ```
+
+`owwExtraModels` is a list, `[{"model", "threshold", "personal"}]`, at most
+four; an empty list is a value and clears the extras (the device holds it as a
+pointer for that reason). The controller lists an extra only once the device
+holds its classifier at the controller's md5 (`em_multiwake.hold_extras`), so
+a push may carry fewer entries than the stored config.
 
 `wakeWordEnabled` is sent on its own, not with the stored config: it is
 Home Assistant's per-Echo picker state, pushed on connect and on change to

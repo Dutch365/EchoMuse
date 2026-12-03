@@ -1337,11 +1337,16 @@ func capabilities() []string {
 	// "wake_preroll": this firmware keeps ~1.5s of wake-stream audio and can
 	// attach it to oww_wake. It does so only against a controller announcing
 	// the same feature. Older firmware simply has no field.
+	//
+	// "oww_extras": this firmware scores owwExtraModels beside owwModel on one
+	// embedding stream and names the winning model on oww_wake (HV-63). The
+	// controller installs extra classifiers only for a device announcing it;
+	// older firmware ignores the key and never sends a model.
 	caps := []string{"speaker", "leds", "led_anim", "buttons",
 		"oww_shadow", "oww_trigger", "button_hold", "audio_mix",
 		"aec_hw_ref", "oww_local_only", "output_chain", "wake_cue", "volume_cue", "remote_volume_arc",
 		"response_level", "wake_mic", "pairing",
-		"wake_word_off", "sendspin", "ble_connect", "wake_preroll"}
+		"wake_word_off", "sendspin", "ble_connect", "wake_preroll", "oww_extras"}
 	if MicUnavailable() == "" {
 		caps = append(caps, "mic")
 	}
@@ -1482,12 +1487,24 @@ func (c *ControlClient) SendPlaybackStats(periods, underruns uint64, stats inter
 // ageMs is how long ago the crossing happened, measured on the device's
 // monotonic clock: an Echo's wall clock is unreliable before NTP, so an
 // absolute device timestamp would be worse than useless.
-func (c *ControlClient) SendOwwShadowCross(score float32, ageMs int64) {
-	_ = c.writeJSON(map[string]interface{}{
+//
+// model names the classifier when it is an extra (owwExtraModels, HV-63);
+// empty, the primary's, the field is omitted and the message is the one older
+// firmware sends.
+func (c *ControlClient) SendOwwShadowCross(score float32, ageMs int64, model string) {
+	_ = c.writeJSON(owwShadowCrossMessage(score, ageMs, model))
+}
+
+func owwShadowCrossMessage(score float32, ageMs int64, model string) map[string]interface{} {
+	msg := map[string]interface{}{
 		"type":  "oww_shadow_cross",
 		"score": score,
 		"ageMs": ageMs,
-	})
+	}
+	if model != "" {
+		msg["model"] = model
+	}
+	return msg
 }
 
 // SendOwwWake asks the controller to start a voice turn, because on-device
@@ -1525,15 +1542,20 @@ func (c *ControlClient) SendOwwShadowCross(score float32, ageMs int64) {
 // announced FeatureWakePreroll: an older controller ignores unknown fields,
 // but the clip is tens of kilobytes on the control plane and is not sent
 // unasked.
+//
+// model is the stem of the classifier that won the crossing (HV-63): owwModel's
+// own, or one of owwExtraModels. Sent whenever known; a controller that reads
+// it takes the phrase from it, and one that does not ignores it. Absent (old
+// firmware) means the primary.
 func (c *ControlClient) SendOwwWake(score, threshold float32, capturedAt time.Time,
-	session uint32, floor float64, barge bool, level *WakeLevel, preRoll []byte) {
-	_ = c.writeJSON(owwWakeMessage(score, threshold, capturedAt, session, floor, barge, level, preRoll))
+	session uint32, floor float64, barge bool, level *WakeLevel, preRoll []byte, model string) {
+	_ = c.writeJSON(owwWakeMessage(score, threshold, capturedAt, session, floor, barge, level, preRoll, model))
 }
 
 // owwWakeMessage is SendOwwWake's body, split out so the field rules can be
 // tested without a socket.
 func owwWakeMessage(score, threshold float32, capturedAt time.Time,
-	session uint32, floor float64, barge bool, level *WakeLevel, preRoll []byte) map[string]interface{} {
+	session uint32, floor float64, barge bool, level *WakeLevel, preRoll []byte, model string) map[string]interface{} {
 	msg := map[string]interface{}{
 		"type":         "oww_wake",
 		"score":        score,
@@ -1552,6 +1574,9 @@ func owwWakeMessage(score, threshold float32, capturedAt time.Time,
 	}
 	if len(preRoll) > 0 {
 		msg["preRoll"] = preRoll
+	}
+	if model != "" {
+		msg["model"] = model
 	}
 	return msg
 }

@@ -592,6 +592,8 @@ def parse_wake(msg: dict, arrived: float) -> dict | None:
         "arrived":   arrived,
         # PCM the Echo scored, or None. Older firmware omits the field.
         "preroll":   decode_preroll(msg.get("preRoll")),
+        # The classifier stem that won (HV-63); None is the primary.
+        "model":     msg["model"] if isinstance(msg.get("model"), str) else None,
     }
 
 

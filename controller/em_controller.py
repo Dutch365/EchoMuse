@@ -114,6 +114,7 @@ import em_ble_gatt
 import em_wakelevel
 import em_micqueue
 import em_wakeverify
+import em_multiwake
 import em_button
 import em_wakeword
 import em_tap_burst
@@ -3148,7 +3149,7 @@ async def _run_voice_locked(device: Device, trigger_label: str = "unknown",
         log.info(f"[{device.device_id}] oww_paused cleared")
         # Release the arbitration claim so another device answering a
         # genuinely new utterance isn't suppressed by a stale window.
-        em_state.wake_arbiter.release(device.device_id)
+        em_multiwake.release(device.device_id)
         # Conversation over — un-pause a media session this turn preempted.
         await em_player.resume_interrupted(device.device_id)
 
@@ -3343,8 +3344,11 @@ async def _claim_wake(device: "Device", heard_at: float | None,
                       level: tuple[float, float] | None = None,
                       by: str = "controller",
                       over_playback: bool = False,
-                      score: float | None = None) -> str:
-    """Claim the utterance for `device`. Loudness still picks; see em_arbiter."""
+                      score: float | None = None, phrase: str = "") -> str:
+    """Claim the utterance for `device`. Loudness still picks; see em_arbiter.
+    `phrase` "" is the house word; a personal phrase contests only its own
+    (em_multiwake.arbiter), never cooling or cooled by the house word's."""
+    arbiter = em_multiwake.arbiter(phrase)
     hold = _arbitration_hold()
     nearest = em_arbiter.nearest_settings()
     if nearest["mode"] == "nearest" and hold > 0:
@@ -3354,10 +3358,10 @@ async def _claim_wake(device: "Device", heard_at: float | None,
         floor_db = round(
             em_wakelevel.dbfs(device.noise_floor) - float(device.mic_gain_db), 1)
     level_db = level[0] if level is not None else None
-    if await em_reliability.should_drop(device.device_id, score):
+    if not phrase and await em_reliability.should_drop(device.device_id, score):
         won_by = em_reliability.held_winner(device.device_id)
     else:
-        won_by = await em_state.wake_arbiter.contest(
+        won_by = await arbiter.contest(
             device.device_id, device.wake_arb_ms / 1000.0,
             heard_at=heard_at, slack_s=_arbitration_slack(), hold_s=hold,
             level=level_db, gains=device.adc_gains,
@@ -3380,13 +3384,14 @@ async def _claim_wake(device: "Device", heard_at: float | None,
             leo_self=em_arbiter.leo_self_of(device.device_id),
             **em_arbiter.contest_switches(nearest),
         )
-        em_reliability.note_claim(device, won_by, level_db, floor_db)
+        em_reliability.note_claim(device, device.device_id if phrase else won_by,
+                                  level_db, floor_db)
     now = asyncio.get_event_loop().time()
     if hold > 0:
         ago = (now - heard_at) * 1000.0 if heard_at is not None else 0.0
         log.info(f"[{device.device_id}] arbitration (held {hold * 1000:.0f}ms): "
                  f"heard {ago:.0f}ms ago, won by {won_by} "
-                 f"({em_state.wake_arbiter.last_why})")
+                 f"({arbiter.last_why}){' for ' + repr(phrase) if phrase else ''}")
     if level is not None:
         heard_wall = time.time() - (now - (heard_at if heard_at is not None else now))
         em_dbwriter.submit(db.log_device, device.device_id, "info", "controller", em_wakelevel.log_line(
@@ -3430,6 +3435,7 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
     session = ev["session"]
     score = ev["score"]
     threshold = ev["threshold"] if ev["threshold"] is not None else device.oww_threshold
+    wake = em_multiwake.classify_event(device, ev)  # HV-63: which phrase fired
     age_s = ev["age_ms"] / 1000.0
     if age_s > em_shadow.MAX_PENDING_WAKE_S:
         # The person has finished speaking; answering now answers silence.
@@ -3445,6 +3451,8 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
         # so each private wake is declined until the device can be told.
         await device.listen_close(session, "wake_off")
         return
+    if await em_multiwake.closed_unless_allowed(device, session, wake):
+        return
     if ev["floor"] is not None:
         # The controller cannot measure the floor from a stream it does not
         # get; the Echo tracks it the same way and sends it with the wake.
@@ -3453,20 +3461,15 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
         f"[{device.device_id}] Wake word detected (source=device, private, "
         f"session={session}, score={score:.3f}, threshold={threshold:.3f}, "
         f"floor={device.noise_floor:.4f}, room_oww={score:.3f})"
-    )
+        + ("" if wake.primary else f" model={wake.model} personal={wake.personal}"))
     em_dbwriter.submit(db.log_device, device.device_id, "info", "device",
                   f"Wake word detected (score={score:.3f}, device)")
     device.cancel_event.clear()
-    if _ringing_devices():
+    if _ringing_devices() and not wake.personal:  # a personal one waits for its check
         # After the clear: the hold sets this event to cut the burst short.
         await _hold_alarms()
     device.last_wake_mono = em_shadow.now() - age_s
-    device.last_wake = {
-        "model":       em_oww_models.prediction_key(device.oww_model),
-        "score":       round(float(score), 4),
-        "threshold":   round(float(threshold), 4),
-        "noise_floor": round(device.noise_floor, 5),
-    }
+    device.last_wake = em_multiwake.wake_record(wake, score, threshold, device.noise_floor)
 
     # The Echo's clip, when this firmware sent one. The check overlaps
     # arbitration. It is awaited before listen_ack: that ack is what plays
@@ -3477,6 +3480,7 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
         device_id=device.device_id, score=float(score),
         rms=em_wakeverify.pcm_rms(clip), pcm=clip,
         streaming=False, has_session=True, device_clip=bool(clip),
+        model=wake.model, phrase=wake.phrase, personal=wake.personal,
     )
     try:
         serves = esphome.can_serve_turn(device.device_id)
@@ -3485,12 +3489,17 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
             won_by = await _claim_wake(device, _wake_heard_at(device, ev),
                                        _device_level(ev), by="device",
                                        over_playback=bool(ev.get("barge")),
-                                       score=float(score))
+                                       score=em_multiwake.arb_score(wake, score, threshold),
+                                       phrase=wake.arb_key)
         if not serves or won_by != device.device_id:
             wake_info = device.last_wake
             device.last_wake = None
+            if not serves and await em_multiwake.closed_unless_vouched(device, session, wake, verify):
+                return
             await device.listen_close(session, "no_ha" if not serves else "ceded")
             if not serves:
+                if wake.personal:  # the Echo drew no ring; the no-HA hold shows one
+                    await leds_listening(device)
                 await esphome.record_dropped_wake(device, f"wakeword({score:.3f})", wake_info)
                 await _leds_turn_end(device)
                 log.info(f"[{device.device_id}] Wake heard but no HA connection — standing down "
@@ -3499,8 +3508,9 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
                               "Wake heard but no HA connection")
             else:
                 # The Echo lit its own listening ring at the crossing; nothing on
-                # a ceding path darkens it otherwise.
-                await leds_off(device)
+                # a ceding path darkens it otherwise. A personal phrase lit none.
+                if not wake.personal:
+                    await leds_off(device)
                 log.info(f"[{device.device_id}] Wake ceded to {won_by} "
                          f"(arbitration; score={score:.3f})")
                 em_dbwriter.submit(db.log_device, device.device_id, "info", "controller",
@@ -3508,15 +3518,17 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
             return
 
         if not await em_wakeverify.finish(verify):
-            em_state.wake_arbiter.release(device.device_id)
+            em_multiwake.release(device.device_id)
             device.last_wake = None
             await device.listen_close(session, "rejected")
-            await leds_off(device)
+            if not wake.personal:  # silent: no ring was drawn, none is cleared
+                await leds_off(device)
             log.info(f"[{device.device_id}] Wake rejected by the second-stage checker")
             em_dbwriter.submit(db.log_device, device.device_id, "info", "controller",
                           "Wake rejected by the second-stage checker")
             return
-
+        if wake.personal and _ringing_devices():
+            await _hold_alarms()
         await device.listen_ack(session)
         device.oww_paused.set()
         device.oww_paused_since = asyncio.get_event_loop().time()
@@ -3564,7 +3576,8 @@ async def _private_barge(device: Device, ev: dict) -> None:
     session = ev["session"]
     in_playback = device.speaking or device.speaker_busy > 0
     phase = "playback" if in_playback else ("thinking" if device.thinking else None)
-    if not device.barge_in_enabled or phase is None or device.barge_detected:
+    if (not device.barge_in_enabled or phase is None or device.barge_detected
+            or em_multiwake.is_extra(device, ev)):  # HV-63: extras never barge
         await device.listen_close(session, "busy")
         log.info(f"[{device.device_id}] wake during a turn declined "
                  f"({'barge-in off' if not device.barge_in_enabled else phase or 'listening'})")
@@ -3608,12 +3621,8 @@ async def _private_barge(device: Device, ev: dict) -> None:
             _put_voice_frame(device, chunk)
     if ev["floor"] is not None:
         device.noise_floor = float(ev["floor"])
-    device.last_wake = {
-        "model":       em_oww_models.prediction_key(device.oww_model),
-        "score":       round(float(score), 4),
-        "threshold":   float(threshold),
-        "noise_floor": round(device.noise_floor, 5),
-    }
+    device.last_wake = em_multiwake.wake_record(
+        em_multiwake.classify_event(device, ev), score, threshold, device.noise_floor)
     if verdict.no_ha:
         # Same stand-down as the stream barge watcher (#417) and the same two
         # reasons: no trace at all leaves an outage invisible, and the cue
@@ -4317,7 +4326,7 @@ async def _stream_listen(device: Device):
 
 async def _drop_rejected_wake(device: Device, model_reset) -> None:
     """The checker refused the wake that won arbitration. Nobody answers."""
-    em_state.wake_arbiter.release(device.device_id)
+    em_multiwake.release(device.device_id)
     device.oww_paused.clear()
     device.oww_paused_since = None
     device.last_wake = None
@@ -5045,6 +5054,8 @@ async def _on_oww_wake(device: Device, msg: dict) -> None:
             f"[{device_id}] oww_wake ignored — mode is "
             f"{device.oww_on_device!r}, not 'on'"
         )
+    elif not em_multiwake.classify(device_id, device.oww_model, msg.get("model")).primary:
+        log.warning(f"[{device_id}] extra wake word {msg.get('model')!r} with no session — ignored")
     elif device.pending_wake.offer(
         msg.get("score"), msg.get("threshold"), msg.get("ageMs"),
         preroll=em_listen.decode_preroll(msg.get("preRoll")),
@@ -5411,12 +5422,12 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         config = await loop.run_in_executor(
             None, db.get_effective_device_config, device_id
         )
-        # A stored value of the wrong type fails the device's whole decode and
-        # the conversions below; dropped, it reads as absent at both ends.
+        # A wrongly typed stored value fails the whole decode: drop it.
         config, bad_keys = em_config_types.drop_invalid(config)
         if bad_keys:
             log.warning(f"[control] {device_id}: stored config has values of "
                         f"the wrong type, not sent: {', '.join(bad_keys)}")
+        config = em_multiwake.prepare_push(device_id, device, config)  # HV-63
         # The Sendspin player advertises itself to Music Assistant under the
         # device's label, which the firmware does not otherwise know. Carried
         # on the same push, so the player starts under the right name rather

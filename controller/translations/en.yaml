@@ -366,6 +366,25 @@ configuration:
       or returns something other than {"accept": true/false}. reject drops
       that wake. The default is accept, so a checker that is down does not
       silence the house.
+  wake_verify_personal_timeout_ms:
+    name: Personal wake phrase check timeout (milliseconds)
+    description: >-
+      How long a personal wake phrase waits for the checker to say who
+      spoke. 1500 is the default; 300 to 2500 are accepted. A personal
+      phrase is answered only when the checker accepts it and names its
+      person. A timeout, an error, a bad answer or no checker URL ignores
+      it silently. The house wake word keeps the timeout and error policy
+      above.
+  personal_wake_words:
+    name: Personal wake phrases (JSON)
+    description: >-
+      Optional. A JSON list naming each personal wake phrase and its model,
+      for example [{"id": "princess_mermaid", "phrase": "hey princess
+      mermaid", "model": "hey_princess_mermaid", "enabled": true}]. The
+      phrase is sent to the wake checker and to Home Assistant when that
+      model wakes an Echo; enabled false ignores its wakes. Entries with no
+      model or phrase are skipped. Which models each Echo listens for is the
+      owwExtraModels device setting. Empty (the default) names none.
   internal_install_secret:
     name: Internal wake-model install secret
     description: >-

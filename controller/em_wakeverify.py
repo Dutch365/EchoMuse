@@ -19,6 +19,18 @@ has nothing to check, and an empty POST is not a second opinion.
 Nothing here is a default host: the URL is the operator's. The hook stays
 off when the URL is empty, and a timeout or a transport error follows
 ``WAKE_VERIFY_ON_ERROR``, which defaults to accept.
+
+Personal wake phrases (HV-63, em_multiwake) are checked here too, and the
+rules for them are the opposite of the house word's. The POST says which
+classifier fired (``model``), its phrase and ``personal: "1"``; the checker
+identifies the speaker on the pre-roll, which takes 400-600ms, so the wait is
+``WAKE_VERIFY_PERSONAL_TIMEOUT_MS`` (default 1500, 300-2500). A personal wake
+is accepted only on ``{"accept": true, "person_ok": true}``. Everything else
+rejects it — a timeout, a transport error, a bad body, no clip, and no
+checker configured at all — whatever ``WAKE_VERIFY_ON_ERROR`` says: a
+personal phrase that cannot be proved to be its person is ignored, silently.
+The house word keeps ``WAKE_VERIFY_TIMEOUT_MS`` and ``WAKE_VERIFY_ON_ERROR``
+exactly as they were.
 """
 
 from __future__ import annotations
@@ -34,6 +46,8 @@ from dataclasses import dataclass
 
 import aiohttp
 
+import em_oww_models
+import em_state
 import em_wake_samples
 
 log = logging.getLogger("echomuse.wakeverify")
@@ -42,6 +56,11 @@ DEFAULT_TIMEOUT_MS = 300
 DEFAULT_ON_ERROR = "accept"
 TIMEOUT_MIN_MS = 50
 TIMEOUT_MAX_MS = 2000
+# A personal phrase waits for voice identification on the pre-roll. Bounded
+# well inside the Echo's 3s ack clock, which also has to hold arbitration.
+DEFAULT_PERSONAL_TIMEOUT_MS = 1500
+PERSONAL_TIMEOUT_MIN_MS = 300
+PERSONAL_TIMEOUT_MAX_MS = 2500
 
 
 @dataclass(frozen=True)
@@ -49,6 +68,7 @@ class Settings:
     url: str = ""
     timeout_s: float = DEFAULT_TIMEOUT_MS / 1000.0
     on_error: str = DEFAULT_ON_ERROR
+    personal_timeout_s: float = DEFAULT_PERSONAL_TIMEOUT_MS / 1000.0
 
     @property
     def enabled(self) -> bool:
@@ -112,22 +132,27 @@ def bind_turn(device, is_wakeword: bool) -> str:
     return ""
 
 
+def _ms(env: Mapping[str, str], key: str, default: int, lo: int, hi: int) -> int:
+    raw = str(env.get(key, "") or "").strip()
+    try:
+        value = int(raw) if raw else default
+    except ValueError:
+        value = default
+    return min(hi, max(lo, value))
+
+
 def parse_settings(env: Mapping[str, str] | None = None) -> Settings:
     env = {} if env is None else env
     url = str(env.get("WAKE_VERIFY_URL", "") or "").strip()
-    raw = str(env.get("WAKE_VERIFY_TIMEOUT_MS", "") or "").strip()
-    if not raw:
-        timeout_ms = DEFAULT_TIMEOUT_MS
-    else:
-        try:
-            timeout_ms = int(raw)
-        except ValueError:
-            timeout_ms = DEFAULT_TIMEOUT_MS
-    timeout_ms = min(TIMEOUT_MAX_MS, max(TIMEOUT_MIN_MS, timeout_ms))
+    timeout_ms = _ms(env, "WAKE_VERIFY_TIMEOUT_MS", DEFAULT_TIMEOUT_MS,
+                     TIMEOUT_MIN_MS, TIMEOUT_MAX_MS)
+    personal_ms = _ms(env, "WAKE_VERIFY_PERSONAL_TIMEOUT_MS", DEFAULT_PERSONAL_TIMEOUT_MS,
+                      PERSONAL_TIMEOUT_MIN_MS, PERSONAL_TIMEOUT_MAX_MS)
     on_error = str(env.get("WAKE_VERIFY_ON_ERROR", DEFAULT_ON_ERROR) or "").strip().lower()
     if on_error not in ("accept", "reject"):
         on_error = DEFAULT_ON_ERROR
-    return Settings(url=url, timeout_s=timeout_ms / 1000.0, on_error=on_error)
+    return Settings(url=url, timeout_s=timeout_ms / 1000.0, on_error=on_error,
+                    personal_timeout_s=personal_ms / 1000.0)
 
 
 def settings() -> Settings:
@@ -155,11 +180,64 @@ def verdict(body, *, on_error: str) -> bool:
     return on_error != "reject"
 
 
-def _fallback(cfg: Settings, device_id: str, reason: str) -> bool:
-    accept = cfg.on_error != "reject"
-    log.info("wake verify %s %s — %s", device_id, reason,
+def personal_verdict(body) -> bool:
+    """A personal phrase: True only for ``accept`` AND ``person_ok``, both
+    the JSON ``true``. A missing, null or non-bool field is a reject."""
+    return (isinstance(body, dict) and body.get("accept") is True
+            and body.get("person_ok") is True)
+
+
+# The fields of the checker's answer a log line may carry. No audio, no
+# tokens, no addresses: the person is a voice-ID key, the rest numbers.
+DECISION_FIELDS = ("phrase", "personal", "person", "person_score",
+                   "person_margin", "person_ok", "why")
+
+# device_id -> the last answer's DECISION_FIELDS, for the log and the tests.
+last_decision: dict[str, dict] = {}
+
+
+def decision(body) -> dict:
+    """The contract's response fields from a body, typed; absent as None."""
+    if not isinstance(body, dict):
+        return {}
+    out = {}
+    for key in DECISION_FIELDS:
+        v = body.get(key)
+        if key in ("personal", "person_ok"):
+            v = v if isinstance(v, bool) else None
+        elif key in ("person_score", "person_margin"):
+            v = float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+        else:
+            v = v if isinstance(v, str) else None
+        out[key] = v
+    return out
+
+
+def _decision_text(d: dict) -> str:
+    if not d:
+        return ""
+    bits = []
+    for key in ("phrase", "person", "person_score", "person_margin", "person_ok", "why"):
+        v = d.get(key)
+        if v is None or v == "":
+            continue
+        bits.append(f"{key}={v:.3f}" if isinstance(v, float) else f"{key}={v}")
+    return f" ({' '.join(bits)})" if bits else ""
+
+
+def _fallback(cfg: Settings, device_id: str, reason: str,
+              personal: bool = False) -> bool:
+    accept = cfg.on_error != "reject" and not personal
+    log.info("wake verify %s %s%s — %s", device_id, reason,
+             " (personal phrase, fails closed)" if personal else "",
              "accept" if accept else "reject")
     return accept
+
+
+def primary_model(device_id: str) -> str:
+    """The stem of the device's configured wake word, "" when unknown."""
+    live = em_state.devices.get(device_id)
+    return em_oww_models.prediction_key(getattr(live, "oww_model", "") or "")
 
 
 async def post_json(url: str, payload: dict, timeout_s: float) -> tuple[int, dict | None]:
@@ -179,10 +257,16 @@ def _note_explicit(device_id: str, gen: int | None) -> None:
 
 
 async def check(cfg: Settings, *, device_id: str, score, rms, pcm: bytes,
-                post=None, gen: int | None = None) -> bool:
-    """POST one clip. Empty URL accepts without a request."""
+                post=None, gen: int | None = None, model: str | None = None,
+                phrase: str = "", personal: bool = False) -> bool:
+    """POST one clip. Empty URL accepts without a request — except for a
+    personal phrase, which no checker can vouch for and is rejected."""
     if not cfg.enabled:
+        if personal:
+            return _fallback(cfg, device_id, "no checker configured", personal)
         return True
+    if personal and not pcm:
+        return _fallback(cfg, device_id, "no clip", personal)
     post = post_json if post is None else post
     wav = em_wake_samples.encode_wav(pcm) if pcm else b""
     payload = {
@@ -191,24 +275,36 @@ async def check(cfg: Settings, *, device_id: str, score, rms, pcm: bytes,
         "rms": None if rms is None else round(float(rms), 6),
         "sample_rate": em_wake_samples.SAMPLE_RATE,
         "audio_wav_b64": base64.b64encode(wav).decode("ascii") if wav else "",
+        # HV-63: which classifier fired. The phrase is lowercase, "" for
+        # the house word; "personal" is a string on this wire, "1" or "0".
+        "model": primary_model(device_id) if model is None else model,
+        "phrase": phrase or "",
+        "personal": "1" if personal else "0",
     }
+    timeout_s = cfg.personal_timeout_s if personal else cfg.timeout_s
     try:
-        status, body = await post(cfg.url, payload, cfg.timeout_s)
+        status, body = await post(cfg.url, payload, timeout_s)
     except asyncio.TimeoutError:
-        return _fallback(cfg, device_id, "timeout")
+        return _fallback(cfg, device_id, "timeout", personal)
     except aiohttp.ClientError:
-        return _fallback(cfg, device_id, "error")
+        return _fallback(cfg, device_id, "error", personal)
     except Exception:
         log.exception("wake verify error")
-        return _fallback(cfg, device_id, "error")
+        return _fallback(cfg, device_id, "error", personal)
     if status >= 400:
-        return _fallback(cfg, device_id, f"http {status}")
-    accepted = verdict(body, on_error=cfg.on_error)
+        return _fallback(cfg, device_id, f"http {status}", personal)
     if not isinstance(body, dict) or not isinstance(body.get("accept"), bool):
-        return _fallback(cfg, device_id, "bad response")
-    if body.get("accept") is True:
+        return _fallback(cfg, device_id, "bad response", personal)
+    found = decision(body)
+    last_decision[device_id] = found
+    if personal:
+        accepted = personal_verdict(body)
+    else:
+        accepted = verdict(body, on_error=cfg.on_error)
+    if accepted:
         _note_explicit(device_id, gen)
-    log.info("wake verify %s — %s", device_id, "accept" if accepted else "reject")
+    log.info("wake verify %s — %s%s", device_id, "accept" if accepted else "reject",
+             _decision_text(found) if personal or found.get("why") else "")
     return accepted
 
 
@@ -244,22 +340,28 @@ def pcm_for_check(controller_pcm: bytes, dev_wake, source: str) -> bytes:
 
 def begin(*, device_id: str, score, rms, pcm: bytes, streaming: bool | None,
           has_session: bool = False, device_clip: bool = False,
-          cfg: Settings | None = None, post=None) -> asyncio.Task | None:
+          cfg: Settings | None = None, post=None, model: str | None = None,
+          phrase: str = "", personal: bool = False) -> asyncio.Task | None:
     """Start the check, or return None when this wake must not be sent.
 
     ``device_clip`` is a private (or otherwise non-streaming) wake that
     brought its own pre-roll. Without that clip the wake is not sent.
+
+    A personal phrase is never None: with no checker, or no clip, its task
+    resolves to a reject, so ``finish`` cannot read "not checked" as accept.
     """
     cfg = settings() if cfg is None else cfg
     gen = _bump(device_id)
-    if not cfg.enabled:
-        return None
-    if classify(has_session, streaming) != "stream" and not (device_clip and pcm):
-        return None
+    if not personal:
+        if not cfg.enabled:
+            return None
+        if classify(has_session, streaming) != "stream" and not (device_clip and pcm):
+            return None
     task = asyncio.create_task(check(
         cfg, device_id=device_id, score=score, rms=rms, pcm=pcm, post=post,
-        gen=gen))
+        gen=gen, model=model, phrase=phrase, personal=personal))
     task.em_device_id = device_id  # type: ignore[attr-defined]
+    task.em_personal = personal  # type: ignore[attr-defined]
     _inflight[device_id] = task
     return task
 
@@ -285,4 +387,6 @@ async def finish(task: asyncio.Task | None) -> bool:
         raise
     except Exception:
         log.exception("wake verify failed")
+        if getattr(task, "em_personal", False):
+            return False
         return settings().on_error != "reject"

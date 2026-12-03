@@ -1,5 +1,18 @@
 # Changelog
 
+## 2.27.1-hv063
+
+House build (Dutch365/home-voice-hub#227): personal wake words beside Hey Leo. Pair with firmware built with the `-hv063` suffix; older firmware ignores the new setting and behaves as before. With `owwExtraModels` empty, the default, nothing changes.
+
+### Added
+
+- `owwExtraModels` (Wake word section, default `[]`): up to four extra wake phrases an Echo scores beside its wake word, each `{"model", "threshold", "personal"}`. A model is listed to an Echo only once it is installed there at the controller's md5; until then the Echo keeps the wake words it has. Active extras are never evicted from the four leftover model slots.
+- A personal phrase is answered only when the wake check accepts it and names its person (`{"accept": true, "person_ok": true}`). A timeout, an error, a bad answer, no clip or no check URL ignores it with nothing shown or played. Its ring comes on after the check; it never barges in over a reply.
+- The wake check POST carries `model`, `phrase` and `personal` (`"1"`/`"0"`). Hey Leo keeps `wake_verify_timeout_ms` and `wake_verify_on_error` unchanged.
+- Add-on options `wake_verify_personal_timeout_ms` (default 1500, 300–2500) and `personal_wake_words` (JSON phrase list, default empty).
+- Home Assistant gets the phrase that fired as `wake_word_phrase`, and the turn records the model that fired.
+- Rollback: reinstall 2.27.1-hv084. Firmware without the extras ignores the setting.
+
 ## 2.27.1-hv084
 
 House build (Dutch365/home-voice-hub#84): upstream controller 2.27.1 with every house change kept. Installed as the local add-on, never from the published image.
