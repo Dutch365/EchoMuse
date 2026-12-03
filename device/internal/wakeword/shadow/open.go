@@ -2,10 +2,10 @@ package shadow
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/wilbowes/EchoMuse/internal/wakeword/ort"
 )
@@ -47,6 +47,14 @@ func ModelStem(owwModel string) string {
 	return strings.TrimSuffix(filepath.Base(name), ".onnx")
 }
 
+// ExtraModel is one entry of owwExtraModels as the device was given it:
+// Model is the controller's value (a stem, or a path for a custom model).
+type ExtraModel struct {
+	Model     string
+	Threshold float32
+	Personal  bool
+}
+
 // Open loads ONNX Runtime and the three models for owwModel, and starts a
 // Scorer.
 //
@@ -54,7 +62,13 @@ func ModelStem(owwModel string) string {
 // device: shadow mode is off until someone installs them, the caller logs it
 // once and carries on with controller-side wake word. That is the whole reason
 // the runtime is dlopen'd rather than linked.
-func Open(owwModel string, threshold float32, onCross func(score, threshold float32, at time.Time)) (*Scorer, error) {
+//
+// extras (owwExtraModels, HV-63) are loaded on the same runtime and scored on
+// the primary's embedding stream. An extra is only ever an addition: one that
+// is missing, fails to load, repeats the primary or another extra, or has no
+// usable threshold is logged, listed in Skipped, and left out. Nothing about
+// an extra can fail Open or change how the primary scores.
+func Open(owwModel string, threshold float32, extras []ExtraModel, onCross func(Crossing)) (*Scorer, error) {
 	dir := Dir()
 	stem := ModelStem(owwModel)
 	if stem == "" {
@@ -95,12 +109,88 @@ func Open(owwModel string, threshold float32, onCross func(score, threshold floa
 		return nil, fmt.Errorf("shadow: %w", err)
 	}
 
-	s := NewScorer(inf, threshold, onCross)
+	plan, skipped := PlanExtras(stem, extras, func(p string) bool { return fileExists(filepath.Join(dir, p)) })
+	var loaded []Extra
+	for _, e := range plan {
+		cls, err := rt.NewClassifier(filepath.Join(dir, e.Model+".onnx"), ort.DefaultOptions())
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("%s (load: %v)", e.Model, err))
+			continue
+		}
+		e.Cls, e.Closer = cls, cls
+		loaded = append(loaded, e)
+	}
+	for _, why := range skipped {
+		log.Printf("[shadow] extra wake word skipped: %s", why)
+	}
+
+	s := NewMultiScorer(inf, threshold, stem, loaded, onCross)
 	s.closer = inf
+	s.skipped = skipped
 	s.info = fmt.Sprintf("onnxruntime %s, model %s, xnnpack=%v, streaming embedding: %s",
 		rt.Version(), stem, inf.XNNPACKActive(), inf.StreamStatus())
+	if len(loaded) > 0 {
+		names := make([]string, len(loaded))
+		for i, e := range loaded {
+			kind := ""
+			if e.Personal {
+				kind = " personal"
+			}
+			names[i] = fmt.Sprintf("%s@%.2f%s", e.Model, e.Threshold, kind)
+		}
+		s.info += ", extras: " + strings.Join(names, " ")
+	}
 	return s, nil
 }
+
+// PlanExtras decides which extras Open will try to load, without loading
+// anything: the stem of each, deduplicated against the primary and each other,
+// with a positive threshold and its file present (exists is given the file
+// NAME, "<stem>.onnx"). Order is kept, and at most MaxExtras survive.
+// skipped says why each other entry was left out, one line per entry.
+func PlanExtras(primaryStem string, extras []ExtraModel, exists func(name string) bool) (plan []Extra, skipped []string) {
+	seen := map[string]bool{primaryStem: true}
+	for _, x := range extras {
+		stem := ModelStem(x.Model)
+		switch {
+		case stem == "":
+			skipped = append(skipped, "(no model named)")
+		case seen[stem]:
+			skipped = append(skipped, fmt.Sprintf("%s (already scored)", stem))
+		case !(x.Threshold > 0 && x.Threshold <= 1):
+			skipped = append(skipped, fmt.Sprintf("%s (threshold %v outside (0, 1])", stem, x.Threshold))
+		case !exists(stem + ".onnx"):
+			skipped = append(skipped, fmt.Sprintf("%s (not installed)", stem))
+		case len(plan) >= MaxExtras:
+			skipped = append(skipped, fmt.Sprintf("%s (more than %d extras)", stem, MaxExtras))
+		default:
+			seen[stem] = true
+			plan = append(plan, Extra{Model: stem, Threshold: x.Threshold, Personal: x.Personal})
+		}
+	}
+	return plan, skipped
+}
+
+// ExtrasSig identifies the extras as the scorer would be built for them now:
+// the list itself (stem and kind, NOT threshold, which changes live) and each
+// file's presence, size and modification time. The caller rebuilds the scorer
+// when it changes, which is how an extra installed after the config arrived
+// comes into use, and how one replaced on disk is reloaded.
+func ExtrasSig(extras []ExtraModel) string {
+	var b strings.Builder
+	for _, x := range extras {
+		stem := ModelStem(x.Model)
+		fmt.Fprintf(&b, "%s/%v=", stem, x.Personal)
+		if st, err := os.Stat(filepath.Join(Dir(), stem+".onnx")); err == nil && !st.IsDir() {
+			fmt.Fprintf(&b, "%d@%d", st.Size(), st.ModTime().UnixNano())
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// Skipped lists the extras Open left out, and why. Fixed at construction.
+func (s *Scorer) Skipped() []string { return s.skipped }
 
 // EmbeddingStreamFile is the streaming embedding model's name in Dir(). It
 // must match em_oww_assets.STREAM_EMBEDDING on the controller, which installs

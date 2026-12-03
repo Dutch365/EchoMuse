@@ -91,6 +91,111 @@ type Stats struct {
 	// average over a 30s window buries a 700ms event under 375 normal frames.
 	MaxInferMs uint32
 	MaxGapMs   uint32
+
+	// FeatureUsAvg / FeatureUsMax are the shared mel+embedding stages per
+	// scored frame, in microseconds: the cost paid once however many phrases
+	// are listened for (HV-63). Means as well as maxima here, unlike the two
+	// above: these answer "what does each classifier cost", which is a
+	// steady-state question, where the maxima answer "why did it drop".
+	FeatureUsAvg uint32
+	FeatureUsMax uint32
+	// Classifiers is one entry per classifier scoring the shared stream,
+	// the primary (owwModel) first, then owwExtraModels in the order given.
+	// A canary reads CPU per phrase from these with 1, 2 and 3 loaded.
+	Classifiers []ClassifierStats
+}
+
+// ClassifierStats is one classifier's share of a reporting window.
+type ClassifierStats struct {
+	Model    string
+	Primary  bool
+	Personal bool
+	// Threshold is this classifier's own bar at the end of the window. For
+	// the primary it is the bar in force (the barge bar during playback),
+	// as Stats.Threshold.
+	Threshold float32
+	// Frames scored, and Crossings this classifier WON (one per wake: when
+	// two cross on one frame only the winner counts).
+	Frames    uint64
+	Crossings uint64
+	MaxScore  float32
+	// ClassifyUsAvg / ClassifyUsMax: this head alone, microseconds per frame.
+	ClassifyUsAvg uint32
+	ClassifyUsMax uint32
+	Errors        uint64
+}
+
+// Crossing is one wake word crossing, as the scorer reports it.
+//
+// At is when the crossing frame was CAPTURED; Threshold is the bar actually
+// cleared (the barge bar for a primary crossing during playback). Model is the
+// classifier stem that won the frame; Primary is true for owwModel's own
+// classifier. Personal marks an extra the controller listed as a personal
+// phrase: the device draws no ring for it and never lets it barge in.
+type Crossing struct {
+	Score     float32
+	Threshold float32
+	At        time.Time
+	Model     string
+	Primary   bool
+	Personal  bool
+}
+
+// Extra is a classifier scored beside the primary on the same embeddings
+// (owwExtraModels, HV-63). Threshold is its own bar, never lowered during
+// playback: barge-in is the primary's alone.
+type Extra struct {
+	Model     string
+	Threshold float32
+	Personal  bool
+	Cls       wakeword.Classifier
+	// Closer releases Cls's session, if it owns one. Nil in tests.
+	Closer io.Closer
+}
+
+// MaxExtras bounds owwExtraModels on the device. Hey Leo plus three personal
+// phrases plus one slot (HV-63 §12) is the most the house plans; each extra
+// costs CPU on every frame forever, so a longer list is refused, not scored.
+const MaxExtras = 4
+
+// classTally accumulates one classifier's window. Guarded by Scorer.mu.
+type classTally struct {
+	frames, crossings, errors uint64
+	maxScore                  float32
+	usSum                     uint64
+	usMax                     uint32
+}
+
+// candidate is one classifier that cleared its bar on a frame.
+type candidate struct {
+	idx       int // 0 = primary, 1.. = extras[idx-1]
+	score     float32
+	threshold float32
+	at        time.Time
+}
+
+// pickWinner chooses between classifiers that crossed on the SAME frame: the
+// highest score relative to its own bar. Raw scores are never compared across
+// models (a head trained to sit at 0.9 is not more sure than one at 0.6). A
+// tie keeps the earlier candidate, so the primary wins an exact tie.
+func pickWinner(cands []candidate) (candidate, bool) {
+	if len(cands) == 0 {
+		return candidate{}, false
+	}
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if ratio(c) > ratio(best) {
+			best = c
+		}
+	}
+	return best, true
+}
+
+func ratio(c candidate) float64 {
+	if c.threshold <= 0 {
+		return float64(c.score) * 1e9 // cannot happen through config; never divides by zero
+	}
+	return float64(c.score) / float64(c.threshold)
 }
 
 // Scorer runs a Detector over pushed audio on its own goroutine.
@@ -104,7 +209,22 @@ type Scorer struct {
 	bargeThreshold float32
 	speakerActive  func() bool
 	refract        time.Duration
-	onCross        func(score, threshold float32, at time.Time)
+	onCross        func(Crossing)
+
+	// primaryModel is the primary classifier's stem, for Crossing.Model and
+	// the stats. Empty when the scorer was built without one (tests).
+	primaryModel string
+	// extras are scored on every ready frame after the primary, from the
+	// same embedding window. Fixed at construction; only their thresholds
+	// change (extraThr, under mu). Nil when owwExtraModels is empty, and
+	// then every path below is the single-classifier one, unchanged.
+	extras   []Extra
+	extraThr []float32
+	// tallies[0] is the primary, tallies[i+1] extras[i]. Under mu.
+	tallies []classTally
+	featUs  uint64
+	featMax uint32
+	featN   uint64
 
 	ch   chan queued
 	done chan struct{}
@@ -125,6 +245,8 @@ type Scorer struct {
 	// info describes the loaded engine for logging: runtime version, model,
 	// whether XNNPACK attached. Set once at construction, never mutated.
 	info string
+	// skipped lists the extras Open left out, and why. Set once.
+	skipped []string
 
 	// Maxima are atomics rather than mutex-guarded state because they are
 	// written on the two hot paths: the mic goroutine (gap) and the scorer
@@ -240,17 +362,70 @@ func (s *Scorer) traceFrame(score, bar float32, crossed bool) {
 // speaker was streaming at the instant the frame was SCORED, and by the time a
 // callback asks, playback may have ended.
 func NewScorer(inf wakeword.Inferer, threshold float32, onCross func(score, threshold float32, at time.Time)) *Scorer {
-	s := &Scorer{
-		det:       wakeword.New(inf),
-		threshold: threshold,
-		refract:   DefaultRefractory,
-		onCross:   onCross,
-		ch:        make(chan queued, queueFrames),
-		done:      make(chan struct{}),
-		quit:      make(chan struct{}),
+	var cb func(Crossing)
+	if onCross != nil {
+		cb = func(c Crossing) { onCross(c.Score, c.Threshold, c.At) }
 	}
+	return NewMultiScorer(inf, threshold, "", nil, cb)
+}
+
+// NewMultiScorer is NewScorer with extra classifiers on the same embedding
+// stream (HV-63) and a callback that is told which one crossed. primary is
+// the primary classifier's stem, reported as Crossing.Model. With no extras
+// it behaves exactly as NewScorer.
+func NewMultiScorer(inf wakeword.Inferer, threshold float32, primary string,
+	extras []Extra, onCross func(Crossing)) *Scorer {
+	s := &Scorer{
+		det:          wakeword.New(inf),
+		threshold:    threshold,
+		refract:      DefaultRefractory,
+		onCross:      onCross,
+		primaryModel: primary,
+		ch:           make(chan queued, queueFrames),
+		done:         make(chan struct{}),
+		quit:         make(chan struct{}),
+	}
+	if len(extras) > MaxExtras {
+		for _, e := range extras[MaxExtras:] {
+			log.Printf("[shadow] extra wake word %q not scored: more than %d extras", e.Model, MaxExtras)
+			if e.Closer != nil {
+				_ = e.Closer.Close()
+			}
+		}
+		extras = extras[:MaxExtras]
+	}
+	for _, e := range extras {
+		if e.Cls == nil {
+			continue
+		}
+		s.extras = append(s.extras, e)
+		s.extraThr = append(s.extraThr, e.Threshold)
+	}
+	s.tallies = make([]classTally, 1+len(s.extras))
 	go s.run()
 	return s
+}
+
+// Models lists the classifiers this scorer runs, primary first.
+func (s *Scorer) Models() []string {
+	out := []string{s.primaryModel}
+	for _, e := range s.extras {
+		out = append(out, e.Model)
+	}
+	return out
+}
+
+// SetExtraThresholds updates the extras' own bars by model stem. A stem the
+// scorer does not run is ignored; a non-positive bar is ignored (zero is
+// "not sent" on this wire, and a bar of zero would fire on silence).
+func (s *Scorer) SetExtraThresholds(byModel map[string]float32) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, e := range s.extras {
+		if t, ok := byModel[e.Model]; ok && t > 0 {
+			s.extraThr[i] = t
+		}
+	}
 }
 
 // SetThreshold updates the crossing threshold, which the controller can change
@@ -386,6 +561,30 @@ func (s *Scorer) Drain() Stats {
 	s.stats = Stats{}
 	out.MaxInferMs = uint32(s.maxInferMs.Swap(0))
 	out.MaxGapMs = uint32(s.maxGapMs.Swap(0))
+	if s.featN > 0 {
+		out.FeatureUsAvg = uint32(s.featUs / s.featN)
+	}
+	out.FeatureUsMax = s.featMax
+	s.featUs, s.featN, s.featMax = 0, 0, 0
+	out.Classifiers = make([]ClassifierStats, len(s.tallies))
+	for i := range s.tallies {
+		t := &s.tallies[i]
+		cs := ClassifierStats{
+			Frames: t.frames, Crossings: t.crossings, MaxScore: t.maxScore,
+			ClassifyUsMax: t.usMax, Errors: t.errors,
+		}
+		if t.frames > 0 {
+			cs.ClassifyUsAvg = uint32(t.usSum / t.frames)
+		}
+		if i == 0 {
+			cs.Model, cs.Primary, cs.Threshold = s.primaryModel, true, out.Threshold
+		} else {
+			e := s.extras[i-1]
+			cs.Model, cs.Personal, cs.Threshold = e.Model, e.Personal, s.extraThr[i-1]
+		}
+		out.Classifiers[i] = cs
+		*t = classTally{}
+	}
 	return out
 }
 
@@ -414,6 +613,11 @@ func (s *Scorer) Close() {
 		// After the goroutine has exited, so no inference is in flight.
 		if s.closer != nil {
 			_ = s.closer.Close()
+		}
+		for _, e := range s.extras {
+			if e.Closer != nil {
+				_ = e.Closer.Close()
+			}
 		}
 	})
 }
@@ -450,6 +654,7 @@ func (s *Scorer) run() {
 			s.recordErr(err)
 			continue
 		}
+		tFeat := time.Now()
 		if !s.det.Ready() {
 			s.mu.Lock()
 			s.stats.Frames++
@@ -465,10 +670,28 @@ func (s *Scorer) run() {
 			s.recordErr(err)
 			continue
 		}
+		tPrimary := time.Now()
+		// The extras read the window the primary just scored. An extra that
+		// fails is counted against itself and skipped for this frame; the
+		// primary's score above stands whatever they do.
+		var xScores []float32
+		var xUs []uint32
+		var xErr []error
+		if len(s.extras) > 0 {
+			xScores = make([]float32, len(s.extras))
+			xUs = make([]uint32, len(s.extras))
+			xErr = make([]error, len(s.extras))
+			for i, e := range s.extras {
+				tx := time.Now()
+				xScores[i], xErr[i] = s.det.ScoreWith(e.Cls)
+				xUs[i] = usSince(tx)
+			}
+		}
 
 		now := time.Now()
 		// Feature extraction plus classification: the whole cost of one frame,
-		// which is what has to fit inside the queue's 640ms of slack.
+		// which is what has to fit inside the queue's 640ms of slack. With
+		// extras loaded, all of their heads are inside it too.
 		if ms := now.Sub(t0).Milliseconds(); ms > s.maxInferMs.Load() {
 			s.maxInferMs.Store(ms)
 		}
@@ -477,6 +700,8 @@ func (s *Scorer) run() {
 		if score > s.stats.MaxScore {
 			s.stats.MaxScore = score
 		}
+		s.tallyFeat(uint32(tFeat.Sub(t0).Microseconds()))
+		s.tallyClass(0, score, uint32(tPrimary.Sub(tFeat).Microseconds()), nil)
 		// At the barge-in bar a single frame is not enough: that bar sits ~10x
 		// below the wake threshold and scores the assistant's own voice, and
 		// one frame there cut long answers off mid-sentence. Two consecutive
@@ -489,7 +714,8 @@ func (s *Scorer) run() {
 			}
 		}
 		above := score >= threshold
-		crossed := above && (!lowBar || s.prevAbove) && now.Sub(s.lastCross) >= s.refract
+		refractory := now.Sub(s.lastCross) < s.refract
+		crossed := above && (!lowBar || s.prevAbove) && !refractory
 		// A crossing at the barge bar is dated from the first of its two
 		// frames (docs/listening.md). Dated from the second, the session
 		// started a frame late and lost "st" of "stop" (VVV, 2026-10-23).
@@ -498,18 +724,76 @@ func (s *Scorer) run() {
 			at = s.prevAt
 		}
 		s.prevAbove, s.prevAt = above, q.at
+
+		// Every classifier that cleared its own bar on THIS frame is a
+		// candidate; one wins (pickWinner). Extras score against their own
+		// bar on one frame, at any time: the barge bar and its two-frame
+		// rule are the primary's alone. The refractory is shared, so one
+		// utterance is one wake whichever head heard it.
+		var cands []candidate
 		if crossed {
+			cands = append(cands, candidate{idx: 0, score: score, threshold: threshold, at: at})
+		}
+		for i := range s.extras {
+			if xErr[i] != nil {
+				s.tallyClass(i+1, 0, xUs[i], xErr[i])
+				continue
+			}
+			s.tallyClass(i+1, xScores[i], xUs[i], nil)
+			if bar := s.extraThr[i]; !refractory && bar > 0 && xScores[i] >= bar {
+				cands = append(cands, candidate{idx: i + 1, score: xScores[i], threshold: bar, at: q.at})
+			}
+		}
+		win, fired := pickWinner(cands)
+		if fired {
 			s.stats.Crossings++
+			s.tallies[win.idx].crossings++
 			s.lastCross = now
 		}
 		s.traceFrame(score, threshold, crossed)
 		s.mu.Unlock()
 
-		if crossed && s.onCross != nil {
-			s.onCross(score, threshold, at)
+		if fired && s.onCross != nil {
+			c := Crossing{Score: win.score, Threshold: win.threshold, At: win.at,
+				Model: s.primaryModel, Primary: true}
+			if win.idx > 0 {
+				e := s.extras[win.idx-1]
+				c.Model, c.Primary, c.Personal = e.Model, false, e.Personal
+			}
+			s.onCross(c)
 		}
 	}
 }
+
+// tallyFeat records the shared stages' cost for one frame. Caller holds mu.
+func (s *Scorer) tallyFeat(us uint32) {
+	s.featUs += uint64(us)
+	s.featN++
+	if us > s.featMax {
+		s.featMax = us
+	}
+}
+
+// tallyClass records one classifier's frame. Caller holds mu.
+func (s *Scorer) tallyClass(i int, score float32, us uint32, err error) {
+	t := &s.tallies[i]
+	t.frames++
+	t.usSum += uint64(us)
+	if us > t.usMax {
+		t.usMax = us
+	}
+	if err != nil {
+		t.errors++
+		s.stats.Errors++
+		s.stats.LastErr = fmt.Sprintf("%s: %v", s.extras[i-1].Model, err)
+		return
+	}
+	if score > t.maxScore {
+		t.maxScore = score
+	}
+}
+
+func usSince(t time.Time) uint32 { return uint32(time.Since(t).Microseconds()) }
 
 func (s *Scorer) recordErr(err error) {
 	s.mu.Lock()

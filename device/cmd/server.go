@@ -930,7 +930,33 @@ func shadowStats(dc *client.DataClient) interface{} {
 		// message that already exists.
 		"maxInferMs": st.MaxInferMs,
 		"maxGapMs":   st.MaxGapMs,
+		// HV-63: what each classifier costs on the shared stream, so a
+		// canary can read CPU per phrase with 1, 2, 3 loaded. The shared
+		// mel+embedding stages are paid once whatever the count.
+		"featureUsAvg": st.FeatureUsAvg,
+		"featureUsMax": st.FeatureUsMax,
+		"classifiers":  classifierStats(st.Classifiers),
 	}
+}
+
+// classifierStats is the wire shape of shadow.ClassifierStats, primary first.
+func classifierStats(in []shadow.ClassifierStats) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(in))
+	for _, c := range in {
+		out = append(out, map[string]interface{}{
+			"model":         c.Model,
+			"primary":       c.Primary,
+			"personal":      c.Personal,
+			"threshold":     c.Threshold,
+			"frames":        c.Frames,
+			"crossings":     c.Crossings,
+			"maxScore":      c.MaxScore,
+			"classifyUsAvg": c.ClassifyUsAvg,
+			"classifyUsMax": c.ClassifyUsMax,
+			"errors":        c.Errors,
+		})
+	}
+	return out
 }
 
 // emmcForStats is the eMMC wear for the stats tick, read at most every six
@@ -1290,6 +1316,12 @@ var shadowState struct {
 	mode    string
 	model   string
 	lastErr string
+	// extrasSig is the owwExtraModels list the running scorer was built
+	// for, with each file's presence (shadow.ExtrasSig): a new list, or an
+	// extra installed after the config arrived, rebuilds the scorer. Empty
+	// for no extras, so a device that never gets the key never rebuilds for
+	// it.
+	extrasSig string
 	// streamSig is the streaming embedding file the running scorer was
 	// built beside (shadow.StreamFileSig), so one installed later is noticed.
 	streamSig string
@@ -1308,6 +1340,8 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	snap := config.Get().Snapshot()
 	mode, model := snap.OwwOnDevice, snap.OwwModel
 	threshold := float32(snap.OwwThreshold)
+	extras := extraModels(snap)
+	extrasSig := shadow.ExtrasSig(extras)
 
 	if mode == config.OnDeviceOff {
 		if dc.ShadowScorer() != nil {
@@ -1324,8 +1358,9 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	// then pushes the config, and this is where that takes effect.
 	streamSig := shadow.StreamFileSig()
 	if sc := dc.ShadowScorer(); sc != nil && shadowState.model == model &&
-		shadowState.streamSig == streamSig {
+		shadowState.streamSig == streamSig && shadowState.extrasSig == extrasSig {
 		sc.SetThreshold(threshold)
+		sc.SetExtraThresholds(extraThresholds(extras))
 		if snap.BargeInEnabled != nil && *snap.BargeInEnabled && spk != nil {
 			sc.SetBargeThreshold(float32(snap.BargeInThreshold), speakerPlaying(spk))
 		} else {
@@ -1342,8 +1377,8 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	// between "shadow" and "on" costs nothing: the scorer is identical in
 	// both and rebuilding it would reload a 12MB runtime and open a fresh
 	// ~1.28s not-ready window every time someone changed their mind.
-	sc, err := shadow.Open(model, threshold, func(score, crossed float32, at time.Time) {
-		onWakeCrossing(cc, dc, spk, srv, score, crossed, at)
+	sc, err := shadow.Open(model, threshold, extras, func(c shadow.Crossing) {
+		onWakeCrossing(cc, dc, spk, srv, c)
 	})
 	if err != nil {
 		if msg := err.Error(); msg != shadowState.lastErr {
@@ -1366,12 +1401,35 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	dc.SetShadowScorer(sc)
 	shadowState.mode, shadowState.model, shadowState.lastErr = mode, model, ""
 	shadowState.streamSig = streamSig
+	shadowState.extrasSig = extrasSig
 	bargeNote := "barge-in off"
 	if snap.BargeInEnabled != nil && *snap.BargeInEnabled {
 		bargeNote = fmt.Sprintf("barge-in bar %.2f", snap.BargeInThreshold)
 	}
 	log.Printf("[shadow] on-device wake word scoring (%s, threshold %.2f, %s) — %s",
 		sc.Info(), threshold, bargeNote, actsOnCrossings(mode))
+}
+
+// extraModels converts the pushed owwExtraModels for the scorer.
+func extraModels(snap config.ConfigMessage) []shadow.ExtraModel {
+	if snap.OwwExtraModels == nil {
+		return nil
+	}
+	var out []shadow.ExtraModel
+	for _, x := range *snap.OwwExtraModels {
+		out = append(out, shadow.ExtraModel{Model: x.Model,
+			Threshold: float32(x.Threshold), Personal: x.Personal})
+	}
+	return out
+}
+
+// extraThresholds is the live threshold of each extra, by stem.
+func extraThresholds(extras []shadow.ExtraModel) map[string]float32 {
+	m := make(map[string]float32, len(extras))
+	for _, x := range extras {
+		m[shadow.ModelStem(x.Model)] = x.Threshold
+	}
+	return m
 }
 
 // replyStillHeard reports whether a voice reply is queued, arriving or still
@@ -1476,24 +1534,39 @@ const speakerRate = 48000
 var localDuck *speaker.LocalDuck
 
 func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
-	spk *speaker.PcmSpeaker, srv *server.Server,
-	score, crossed float32, at time.Time) {
+	spk *speaker.PcmSpeaker, srv *server.Server, c shadow.Crossing) {
+	score, crossed, at := c.Score, c.Threshold, c.At
 	ageMs := time.Since(at).Milliseconds()
+	// An extra's crossing names its model; the primary's message is the one
+	// it has always been.
+	shadowModel := ""
+	if !c.Primary {
+		shadowModel = c.Model
+	}
 	if config.Get().Snapshot().OwwOnDevice != config.OnDeviceOn {
-		cc.SendOwwShadowCross(score, ageMs)
+		cc.SendOwwShadowCross(score, ageMs, shadowModel)
 		return
 	}
 	if srv != nil && srv.IsMuted() {
 		// Still reported, because a crossing while muted is real data about
 		// the detector and shadow mode would have recorded it. It just does
 		// not become a turn.
-		cc.SendOwwShadowCross(score, ageMs)
+		cc.SendOwwShadowCross(score, ageMs, shadowModel)
 		log.Printf("[shadow] wake %.3f suppressed — muted", score)
 		return
 	}
 	if !config.Get().WakeWordOn() {
-		cc.SendOwwShadowCross(score, ageMs)
+		cc.SendOwwShadowCross(score, ageMs, shadowModel)
 		log.Printf("[shadow] wake %.3f suppressed — wake word off", score)
+		return
+	}
+	// HV-63: barge-in is the primary's alone, and a personal phrase lights
+	// nothing until the controller has checked who spoke (listen.ExtraWake).
+	isWake, ringNow := listen.ExtraWake(c.Primary, c.Personal,
+		spk != nil && spk.VoiceAudible(wakeword.ScoreSpan))
+	if !isWake {
+		cc.SendOwwShadowCross(score, ageMs, shadowModel)
+		log.Printf("[shadow] %s %.3f over a reply — extras never barge in", c.Model, score)
 		return
 	}
 	var session uint32
@@ -1517,7 +1590,11 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	// frame superseding a local one. Only devices that have received a
 	// listening spec (config push) can do this; everyone else keeps the old
 	// behaviour exactly.
-	if srv != nil {
+	//
+	// HV-63: not for a personal phrase. Its wake check (the speaker's voice)
+	// takes up to 1.5s and rejects silently, so a ring here would flash for
+	// every rejected wake; the controller lights it after listen_ack.
+	if srv != nil && ringNow {
 		if raw := config.Get().Snapshot().ListeningAnim; len(raw) > 0 {
 			var spec server.AnimSpec
 			if err := json.Unmarshal(raw, &spec); err == nil && spec.Pattern != "" {
@@ -1527,7 +1604,9 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	}
 	// Duck with the ring, not a round trip later. Music only: a reply being
 	// barged over is cut, not ducked.
-	if spk != nil && localDuck != nil && spk.MusicAudible(0) {
+	// Not for a personal phrase either: a dip in the music is as visible as
+	// the ring, and the controller ducks for the turn once it is accepted.
+	if spk != nil && localDuck != nil && ringNow && spk.MusicAudible(0) {
 		localDuck.Start(config.Get().DuckDb)
 	}
 	barge := spk != nil && spk.VoiceAudible(wakeword.ScoreSpan)
@@ -1550,7 +1629,7 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	if cc.HasFeature(client.FeatureWakePreroll) {
 		pre = dc.WakePreroll(at)
 	}
-	cc.SendOwwWake(score, crossed, at, session, dc.ListenFloor(), barge, lv, pre)
+	cc.SendOwwWake(score, crossed, at, session, dc.ListenFloor(), barge, lv, pre, c.Model)
 }
 
 // syncListenState resolves what the device does with its wake stream and

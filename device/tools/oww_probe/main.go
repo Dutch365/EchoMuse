@@ -29,6 +29,15 @@
 //	    -classifier /data/local/tmp/hey_mycroft_v0.1.onnx \
 //	    -fixture /data/local/tmp/ort_fixture.bin -seconds 30
 //
+// HV-63: -extra scores more classifiers on the SAME embedding stream, the way
+// the firmware scores owwExtraModels, and phase 2 then reports what each head
+// adds. Run it with no -extra, then one, two and three (the classifier itself
+// may be repeated if the real extras are not on the device yet):
+//
+//	oww_probe ... -seconds 60
+//	oww_probe ... -seconds 60 -extra /data/local/tmp/hey_princess_mermaid.onnx
+//	oww_probe ... -seconds 60 -extra a.onnx,b.onnx,c.onnx
+//
 // Exit status is 0 only if every stage matched Python.
 package main
 
@@ -38,6 +47,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -58,6 +68,7 @@ func main() {
 		spinning = flag.Bool("spinning", false, "leave ORT's thread-pool spin-wait enabled (the costly default)")
 		stream   = flag.String("stream", "", "streaming embedding model (default: embedding_stream.onnx in -models, if it is there)")
 		noStream = flag.Bool("no-stream", false, "use the stock embedding model even if a streaming one is present")
+		extra    = flag.String("extra", "", "comma-separated extra classifier .onnx files, scored on the same embeddings (HV-63)")
 	)
 	flag.Parse()
 
@@ -76,7 +87,13 @@ func main() {
 		streamPath = ""
 	}
 
-	if err := run(*lib, *modelDir, *clsPath, *fxPath, streamPath, *seconds,
+	var extras []string
+	for _, p := range strings.Split(*extra, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			extras = append(extras, p)
+		}
+	}
+	if err := run(*lib, *modelDir, *clsPath, *fxPath, streamPath, extras, *seconds,
 		ort.Options{Threads: *threads, XNNPACK: *xnnpack, AllowSpinning: *spinning}); err != nil {
 		fmt.Fprintf(os.Stderr, "oww_probe: %v\n", err)
 		os.Exit(1)
@@ -88,7 +105,7 @@ func exists(p string) bool {
 	return err == nil && !st.IsDir()
 }
 
-func run(lib, modelDir, clsPath, fxPath, streamPath string, seconds int, opts ort.Options) error {
+func run(lib, modelDir, clsPath, fxPath, streamPath string, extraPaths []string, seconds int, opts ort.Options) error {
 	fx, err := fixture.LoadORT(fxPath)
 	if err != nil {
 		return err
@@ -154,8 +171,26 @@ func run(lib, modelDir, clsPath, fxPath, streamPath string, seconds int, opts or
 		fmt.Printf("  probe      ok                       classifier %.6f matches Python\n", score)
 	}
 
+	// Extras load on the same runtime and read the probe window; there is no
+	// Python reference for a model other than the fixture's, so this checks
+	// they load on this device's ORT and return one score in [0, 1].
+	var extras []*ort.ClassifierSession
+	for _, p := range extraPaths {
+		c, err := rt.NewClassifier(p, opts)
+		if err != nil {
+			return fmt.Errorf("extra classifier %s: %w", p, err)
+		}
+		defer c.Close()
+		s, err := c.Classify(fx.ClsProbeIn)
+		if err != nil || s < 0 || s > 1 {
+			return fmt.Errorf("extra classifier %s: probe gave %v (%v)", p, s, err)
+		}
+		fmt.Printf("  extra      ok %-24s probe %.6f\n", filepath.Base(p), s)
+		extras = append(extras, c)
+	}
+
 	if seconds > 0 {
-		if err := paced(inf, fx, seconds); err != nil {
+		if err := paced(inf, fx, seconds, extras, extraPaths); err != nil {
 			return err
 		}
 	}
@@ -173,8 +208,10 @@ func run(lib, modelDir, clsPath, fxPath, streamPath string, seconds int, opts or
 // wake stream runs 24/7 on top of an existing ~18-20% mic-pipeline baseline.
 // Per-frame latency is reported too, but only as a headroom check: it has 80ms
 // to fit inside, and being fast is worth nothing if it costs a whole core.
-func paced(inf *ort.Inferer, fx *fixture.ORT, seconds int) error {
-	fmt.Printf("\n== phase 2: cost at the real 12.5Hz duty cycle, %ds ==\n", seconds)
+func paced(inf *ort.Inferer, fx *fixture.ORT, seconds int,
+	extras []*ort.ClassifierSession, extraPaths []string) error {
+	fmt.Printf("\n== phase 2: cost at the real 12.5Hz duty cycle, %ds, %d classifier(s) ==\n",
+		seconds, 1+len(extras))
 
 	d := wakeword.New(inf)
 	frames := seconds * wakeword.SampleRate / wakeword.ChunkSamples
@@ -187,6 +224,11 @@ func paced(inf *ort.Inferer, fx *fixture.ORT, seconds int) error {
 
 	lat := make([]time.Duration, 0, frames)
 	var late int
+	// Per stage: the shared features (Push), then each head. Index 0 is the
+	// primary classifier, 1.. the extras.
+	var featSum time.Duration
+	headSum := make([]time.Duration, 1+len(extras))
+	scored := 0
 	start := time.Now()
 	for i := 0; i < frames; i++ {
 		// Real audio, looped. Silence would be unrepresentative: these are
@@ -199,9 +241,22 @@ func paced(inf *ort.Inferer, fx *fixture.ORT, seconds int) error {
 			return fmt.Errorf("frame %d: push: %w", i, err)
 		}
 		if d.Ready() {
+			tf := time.Now()
+			featSum += tf.Sub(t0)
 			if _, err := d.Score(); err != nil {
 				return fmt.Errorf("frame %d: score: %w", i, err)
 			}
+			th := time.Now()
+			headSum[0] += th.Sub(tf)
+			for k, c := range extras {
+				if _, err := d.ScoreWith(c); err != nil {
+					return fmt.Errorf("frame %d: extra %d: %w", i, k+1, err)
+				}
+				now := time.Now()
+				headSum[k+1] += now.Sub(th)
+				th = now
+			}
+			scored++
 		}
 		lat = append(lat, time.Since(t0))
 
@@ -231,6 +286,14 @@ func paced(inf *ort.Inferer, fx *fixture.ORT, seconds int) error {
 	fmt.Printf("  CPU        %.1f%% of one core  (%.2fs of CPU in %.1fs wall)\n",
 		cpu/wall.Seconds()*100, cpu, wall.Seconds())
 	fmt.Printf("  RSS        %d KB peak\n", ru1.Maxrss)
+	if scored > 0 {
+		per := func(d time.Duration) float64 { return ms(d) / float64(scored) }
+		fmt.Printf("  features   %.2fms per scored frame (shared by every classifier)\n", per(featSum))
+		fmt.Printf("  head       %.3fms primary\n", per(headSum[0]))
+		for k := range extras {
+			fmt.Printf("  head       %.3fms %s\n", per(headSum[k+1]), filepath.Base(extraPaths[k]))
+		}
+	}
 	return nil
 }
 

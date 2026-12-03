@@ -33,7 +33,7 @@ type record struct {
 	score    float32
 }
 
-func loadFixture(t *testing.T) []record {
+func loadFixture(t testing.TB) []record {
 	t.Helper()
 	raw, err := os.ReadFile("testdata/stream_fixture.bin")
 	if err != nil {

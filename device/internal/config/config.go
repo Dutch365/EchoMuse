@@ -34,6 +34,12 @@ type Device struct {
 	// Wake word
 	OwwThreshold float64
 	OwwModel     string
+	// OwwExtraModels are classifiers scored beside OwwModel on the same
+	// embedding stream (HV-63): personal wake phrases. Empty, the default,
+	// is the single-classifier device exactly as before. Replaced whole by a
+	// push that carries the key, including with an empty list; untouched by
+	// one that does not.
+	OwwExtraModels []ExtraWakeModel
 	// BargeInEnabled / BargeInThreshold mirror the controller's barge-in
 	// settings. The device needs them for on-device scoring: while the speaker
 	// is streaming, the controller lowers its wake bar to BargeInThreshold
@@ -275,6 +281,9 @@ func (d *Device) Apply(msg ConfigMessage) {
 	if msg.OwwModel != "" {
 		d.OwwModel = msg.OwwModel
 	}
+	if msg.OwwExtraModels != nil {
+		d.OwwExtraModels = append([]ExtraWakeModel{}, (*msg.OwwExtraModels)...)
+	}
 	if msg.OwwOnDevice != "" {
 		d.OwwOnDevice = normaliseOnDevice(msg.OwwOnDevice)
 	}
@@ -502,12 +511,15 @@ func (d *Device) Snapshot() ConfigMessage {
 	sendspinEnabled := d.SendspinEnabled != nil && *d.SendspinEnabled
 	sendspinUnpaired := d.SendspinUnpaired != nil && *d.SendspinUnpaired
 	remoteVolumeArc := d.RemoteVolumeArc
+	// Copied: the caller reads it after RUnlock.
+	extras := append([]ExtraWakeModel{}, d.OwwExtraModels...)
 	return ConfigMessage{
 		VadThreshold:        d.VadThreshold,
 		VadSpeechMs:         d.VadSpeechMs,
 		VadSilenceMs:        d.VadSilenceMs,
 		OwwThreshold:        d.OwwThreshold,
 		OwwModel:            d.OwwModel,
+		OwwExtraModels:      &extras,
 		OwwOnDevice:         d.OwwOnDevice,
 		BargeInEnabled:      &bargeInEnabled,
 		BargeInThreshold:    d.BargeInThreshold,
@@ -556,6 +568,11 @@ type ConfigMessage struct {
 	OwwThreshold   float64 `json:"owwThreshold,omitempty"`
 	OwwModel       string  `json:"owwModel,omitempty"`
 	OwwOnDevice    string  `json:"owwOnDevice,omitempty"`
+	// OwwExtraModels: a POINTER, so an empty list (no extra phrases) is a
+	// value that reaches the device and clears the old one, where a plain
+	// slice with omitempty would be indistinguishable from a push without
+	// the key. Same reason as ConsolePassword below.
+	OwwExtraModels *[]ExtraWakeModel `json:"owwExtraModels,omitempty"`
 	// ConsolePassword is the hashed record emOS's init checks before handing
 	// over a shell on the USB serial console. A POINTER, and it has to be: an
 	// EMPTY record is the legitimate "no password" setting, so with a plain
@@ -622,6 +639,17 @@ type ConfigMessage struct {
 	// Carried as raw JSON so this package does not depend on the
 	// animation renderer's types.
 	ListeningAnim json.RawMessage `json:"listeningAnim,omitempty"`
+}
+
+// ExtraWakeModel is one entry of owwExtraModels (HV-63, docs/config-keys.md):
+// a classifier stem (or a custom model's path, as owwModel), its own
+// threshold, and whether it is a personal phrase. A personal phrase draws no
+// listening ring at its crossing (the controller lights it on listen_ack, after
+// the wake check) and never barges in over a reply.
+type ExtraWakeModel struct {
+	Model     string  `json:"model"`
+	Threshold float64 `json:"threshold"`
+	Personal  bool    `json:"personal"`
 }
 
 // clampMicGainDb bounds the fixed mic gain to a sane range: 0dB (unity —

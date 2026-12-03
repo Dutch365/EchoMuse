@@ -125,7 +125,7 @@ func TestPrerollResidentSize(t *testing.T) {
 
 func TestOwwWakeCarriesPrerollOnlyWhenPresent(t *testing.T) {
 	at := time.Unix(1_700_000_000, 0)
-	plain := owwWakeMessage(0.9, 0.5, at, 7, 0.01, false, nil, nil)
+	plain := owwWakeMessage(0.9, 0.5, at, 7, 0.01, false, nil, nil, "")
 	if _, ok := plain["preRoll"]; ok {
 		t.Fatal("a wake with no clip must omit preRoll — older controllers ignore unknown fields, and the field is large")
 	}
@@ -134,7 +134,7 @@ func TestOwwWakeCarriesPrerollOnlyWhenPresent(t *testing.T) {
 	}
 
 	clip := bytes.Repeat([]byte{0x00, 0x10}, 100)
-	with := owwWakeMessage(0.9, 0.5, at, 7, 0.01, true, nil, clip)
+	with := owwWakeMessage(0.9, 0.5, at, 7, 0.01, true, nil, clip, "")
 	raw, err := json.Marshal(with)
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +154,7 @@ func TestOwwWakeCarriesPrerollOnlyWhenPresent(t *testing.T) {
 
 	// No session: a streaming on-device wake still carries the clip, and
 	// still omits the private-listening fields.
-	stream := owwWakeMessage(0.4, 0.5, at, 0, 0, false, nil, clip)
+	stream := owwWakeMessage(0.4, 0.5, at, 0, 0, false, nil, clip, "")
 	if _, ok := stream["session"]; ok {
 		t.Fatal("session 0 must stay omitted")
 	}

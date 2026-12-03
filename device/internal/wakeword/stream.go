@@ -328,11 +328,29 @@ func (d *Detector) stepFrames(end int) []float32 {
 // Score runs the classifier over the most recent FeatWindow embeddings.
 // Returns ErrNotReady until enough have accumulated.
 func (d *Detector) Score() (float32, error) {
+	return d.ScoreWith(d.inf)
+}
+
+// Classifier is a wake word head on its own: the third stage of Inferer,
+// without the feature models. Every openWakeWord classifier reads the same
+// [FeatWindow, FeatDim] embedding window, so one Detector's mel+embedding
+// stream feeds any number of them (HV-63): the expensive stages run once per
+// 80ms frame however many phrases are listened for, and each extra phrase
+// costs one small classifier run.
+type Classifier interface {
+	Classify(feats []float32) (float32, error)
+}
+
+// ScoreWith runs c over the same FeatWindow embeddings Score uses. The window
+// is read, never copied or advanced, so any number of classifiers may score
+// one frame, in any order, and each sees identical input. Returns ErrNotReady
+// until enough embeddings have accumulated.
+func (d *Detector) ScoreWith(c Classifier) (float32, error) {
 	if !d.Ready() {
 		return 0, ErrNotReady
 	}
 	feats := d.feat[len(d.feat)-FeatWindow*FeatDim:]
-	s, err := d.inf.Classify(feats)
+	s, err := c.Classify(feats)
 	if err != nil {
 		return 0, fmt.Errorf("wakeword: classify: %w", err)
 	}
