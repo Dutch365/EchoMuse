@@ -52,12 +52,12 @@ def test_every_fork_main_option_survives():
 
 def test_house_version_and_new_keys():
     cfg = _config()
-    assert cfg["version"] == "2.27.1-hv084"
+    assert cfg["version"] == "2.27.1-hv063"
     assert cfg["options"]["ha_volume_law"] == "legacy"
     assert cfg["schema"]["ha_volume_law"] == "list(legacy|stock)"
     assert cfg["options"]["internal_install_secret"] == ""
     assert cfg["schema"]["internal_install_secret"] == "password?"
-    assert "## 2.27.1-hv084" in (CONTROLLER / "CHANGELOG.md").read_text()
+    assert "## 2.27.1-hv063" in (CONTROLLER / "CHANGELOG.md").read_text()
 
 
 def test_share_is_mapped_writable():

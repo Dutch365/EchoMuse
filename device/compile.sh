@@ -9,6 +9,10 @@ if echo "$GIT_VERSION" | grep -q "dirty"; then
 else
     VERSION="$GIT_VERSION"
 fi
+# House builds (Dutch365 fork) carry the work item that last changed the
+# firmware as a version suffix, e.g. v2.19.0-50-ge35ec4f-hv063. Set
+# EM_EXTRA_TAGS to override it, or to "" for an upstream-style version.
+EM_EXTRA_TAGS="${EM_EXTRA_TAGS-hv063}"
 [ -n "$EM_EXTRA_TAGS" ] && VERSION="${VERSION}-${EM_EXTRA_TAGS// /-}"
 echo "Building EchoMuse $VERSION..."
 
