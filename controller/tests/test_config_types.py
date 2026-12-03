@@ -39,7 +39,8 @@ NOT_CONFIG = {"type", "hasBeamforming", "listeningAnim",
               "wakeWordEnabled"}
 
 GO_KIND = {"int": T.INT, "float64": T.FLOAT, "bool": T.BOOL,
-           "string": T.STR, "[]float64": T.FLOAT_LIST}
+           "string": T.STR, "[]float64": T.FLOAT_LIST,
+           "[]ExtraWakeModel": T.EXTRA_MODELS}
 
 
 def _go_fields() -> dict[str, str]:
@@ -95,6 +96,20 @@ def test_every_registration_conversion_is_covered():
     (T.BOOL, [True, False], ["false", 0, 1, None]),
     (T.STR, ["", "hey_jarvis_v0.1"], [1, None, ["x"]]),
     (T.FLOAT_LIST, [[], [0.0] * 8, [1, -2.5]], [[1, None], [math.nan], "0,0", None]),
+    # HV-63: owwExtraModels, the firmware's []ExtraWakeModel, at most four.
+    (T.EXTRA_MODELS,
+     [[], [{"model": "hey_princess_mermaid", "threshold": 0.65, "personal": True}],
+      [{"model": "/app/data/oww_models/hey_grok.onnx", "threshold": 1, "personal": False}],
+      [{"model": f"m{i}", "threshold": 0.5, "personal": True} for i in range(4)]],
+     [None, {}, "[]", [None], [{"model": "", "threshold": 0.5, "personal": True}],
+      [{"model": "m", "threshold": 0, "personal": True}],
+      [{"model": "m", "threshold": 1.01, "personal": True}],
+      [{"model": "m", "threshold": math.nan, "personal": True}],
+      [{"model": "m", "threshold": "0.6", "personal": True}],
+      [{"model": "m", "threshold": True, "personal": True}],
+      [{"model": "m", "threshold": 0.5, "personal": "true"}],
+      [{"model": "m", "threshold": 0.5}],
+      [{"model": f"m{i}", "threshold": 0.5, "personal": True} for i in range(5)]]),
 ])
 def test_fits_from_the_edges(kind, good, bad):
     for v in good:

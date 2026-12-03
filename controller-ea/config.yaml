@@ -231,6 +231,14 @@ options:
   wake_verify_timeout_ms: 300
   # accept: a timeout or an error still wakes. reject: drop the wake.
   wake_verify_on_error: "accept"
+  # HV-63: a personal wake phrase waits this long for the checker to name
+  # the speaker. Any timeout, error or bad answer rejects it, whatever
+  # wake_verify_on_error says, and so does an empty wake_verify_url.
+  wake_verify_personal_timeout_ms: 1500
+  # HV-63: the personal wake phrases, as JSON. Names the phrase each model
+  # stands for (sent to the checker and to Home Assistant) and can turn one
+  # off. Which phrases an Echo listens for is the owwExtraModels config key.
+  personal_wake_words: "[]"
   # Shared with the add-on that installs a wake model on chosen Dots.
   # Empty disables POST /api/internal/oww_install. The value is compared
   # and then discarded; it is not logged and it does not grant any other
@@ -299,5 +307,7 @@ schema:
   wake_verify_url: "str"
   wake_verify_timeout_ms: "int(50,2000)"
   wake_verify_on_error: "list(accept|reject)"
+  wake_verify_personal_timeout_ms: "int(300,2500)"
+  personal_wake_words: "str?"
   internal_install_secret: "password?"
   ha_volume_law: "list(legacy|stock)"
