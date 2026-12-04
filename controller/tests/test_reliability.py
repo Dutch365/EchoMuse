@@ -81,7 +81,7 @@ def test_garbage_env_keeps_the_defaults():
 def test_addon_options_use_those_defaults():
     cfg = yaml.safe_load((CONTROLLER / "config.yaml").read_text())
     opt = cfg["options"]
-    assert cfg["version"] == "2.27.1-hv063"
+    assert cfg["version"] == "2.27.2-hv080"
     assert opt["arb_score_mode"] == "shadow"
     assert opt["loser_cooldown_mode"] == "log"
     assert opt["loser_cooldown_s"] == 7

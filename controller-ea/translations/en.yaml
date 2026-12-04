@@ -385,6 +385,20 @@ configuration:
       model wakes an Echo; enabled false ignores its wakes. Entries with no
       model or phrase are skipped. Which models each Echo listens for is the
       owwExtraModels device setting. Empty (the default) names none.
+  personal_tail_max_ms:
+    name: Personal wake phrase tail trim (milliseconds)
+    description: >-
+      A personal phrase's wake fires before its last word ends. Its turn
+      starts after the rest of the wake word, at the first pause, and at
+      most this far past the moment it fired. 600 is the default; 0 to
+      1200 are accepted. 0 turns the trim off.
+  personal_ring_early:
+    name: Ring at once for a personal wake phrase
+    description: >-
+      On (the default), the listening ring lights the moment a personal
+      phrase is heard, as it does for the house wake word. The wake sound
+      still waits for the checker, and a rejected wake goes dark with no
+      sound. Off lights the ring only after the checker accepts.
   internal_install_secret:
     name: Internal wake-model install secret
     description: >-
