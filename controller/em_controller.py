@@ -3437,11 +3437,15 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
     threshold = ev["threshold"] if ev["threshold"] is not None else device.oww_threshold
     wake = em_multiwake.classify_event(device, ev)  # HV-63: which phrase fired
     age_s = ev["age_ms"] / 1000.0
+    # HV-80: a personal phrase rings at the crossing like Hey Leo (A2); one row each (A4).
+    lit = wake.personal and wake.allowed and em_multiwake.ring_early()
+    row = em_multiwake.PersonalWakeRow(device, ev, wake, "early" if lit else "late")
     if age_s > em_shadow.MAX_PENDING_WAKE_S:
         # The person has finished speaking; answering now answers silence.
         log.warning(f"[{device.device_id}] on-device wake dropped — {age_s:.1f}s old "
                     f"(limit {em_shadow.MAX_PENDING_WAKE_S:.1f}s)")
         await device.listen_close(session, "stale")
+        row.write("stale", f"{age_s:.1f}s old")
         return
     if device.muted:
         await device.listen_close(session, "muted")
@@ -3453,6 +3457,8 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
         return
     if await em_multiwake.closed_unless_allowed(device, session, wake):
         return
+    if lit:
+        await leds_listening(device)
     if ev["floor"] is not None:
         # The controller cannot measure the floor from a stream it does not
         # get; the Echo tracks it the same way and sends it with the wake.
@@ -3480,7 +3486,10 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
         device_id=device.device_id, score=float(score),
         rms=em_wakeverify.pcm_rms(clip), pcm=clip,
         streaming=False, has_session=True, device_clip=bool(clip),
-        model=wake.model, phrase=wake.phrase, personal=wake.personal,
+        model=wake.model, phrase=wake.phrase, personal=wake.personal, t0=ev["arrived"],
+        post_audio=lambda: em_multiwake.post_crossing_audio(device.listen_router, session, min(
+            em_listen.POST_CHECK_MS / 1000 - age_s, em_wakeverify.budget_left_s(
+                em_wakeverify.settings(), ev["arrived"]) / 2)),
     )
     try:
         serves = esphome.can_serve_turn(device.device_id)
@@ -3495,10 +3504,14 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
             wake_info = device.last_wake
             device.last_wake = None
             if not serves and await em_multiwake.closed_unless_vouched(device, session, wake, verify):
+                if lit:
+                    await leds_off(device)
+                row.write("reject", "no_ha, not vouched")
                 return
             await device.listen_close(session, "no_ha" if not serves else "ceded")
+            row.write("ceded" if serves else "no_ha", "" if serves else "no HA connection")
             if not serves:
-                if wake.personal:  # the Echo drew no ring; the no-HA hold shows one
+                if wake.personal and not lit:  # no ring yet; the no-HA hold shows one
                     await leds_listening(device)
                 await esphome.record_dropped_wake(device, f"wakeword({score:.3f})", wake_info)
                 await _leds_turn_end(device)
@@ -3508,8 +3521,8 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
                               "Wake heard but no HA connection")
             else:
                 # The Echo lit its own listening ring at the crossing; nothing on
-                # a ceding path darkens it otherwise. A personal phrase lit none.
-                if not wake.personal:
+                # a ceding path darkens it otherwise, nor the one lit early (HV-80).
+                if not wake.personal or lit:
                     await leds_off(device)
                 log.info(f"[{device.device_id}] Wake ceded to {won_by} "
                          f"(arbitration; score={score:.3f})")
@@ -3517,11 +3530,14 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
                               f"Wake ceded to {won_by} (arbitration)")
             return
 
-        if not await em_wakeverify.finish(verify):
+        accepted = await em_wakeverify.finish(verify)
+        row.note_verify(verify)
+        if not accepted:
             em_multiwake.release(device.device_id)
             device.last_wake = None
             await device.listen_close(session, "rejected")
-            if not wake.personal:  # silent: no ring was drawn, none is cleared
+            row.write("reject", (em_wakeverify.last_decision.get(device.device_id) or {}).get("why") or "")
+            if not wake.personal or lit:  # silent: no sound; a ring is cleared
                 await leds_off(device)
             log.info(f"[{device.device_id}] Wake rejected by the second-stage checker")
             em_dbwriter.submit(db.log_device, device.device_id, "info", "controller",
@@ -3530,6 +3546,8 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
         if wake.personal and _ringing_devices():
             await _hold_alarms()
         await device.listen_ack(session)
+        row.note_ack()
+        trim = em_multiwake.arm_tail_trim(device, session, wake)  # HV-80 A1
         device.oww_paused.set()
         device.oww_paused_since = asyncio.get_event_loop().time()
         await device.beam_lock()
@@ -3537,6 +3555,8 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
             await _run_voice_locked(device, trigger_label=f"wakeword-dev({score:.3f})",
                                     is_wakeword=True, session=session)
         finally:
+            row.note_trim(trim)
+            row.write("accept")
             # Idempotent: normally closed at end of speech already.
             if device.listen_session == session:
                 await device.listen_close(session, "turn_end")

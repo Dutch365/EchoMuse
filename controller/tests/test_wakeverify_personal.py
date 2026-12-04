@@ -139,7 +139,9 @@ def test_the_answers_fields_are_kept_for_the_log():
     d = V.last_decision["girls_room"]
     assert d == {"phrase": "hey princess mermaid", "personal": True, "person": "caycay",
                  "person_score": 0.81, "person_margin": 0.09, "person_ok": True,
-                 "why": "person_ok"}
+                 "why": "person_ok", "lock_rule": None}
+    # HV-80: the Dell's lock_rule is kept for the log when it sends one.
+    assert V.decision({**ACCEPTED, "lock_rule": "margin"})["lock_rule"] == "margin"
     assert V.decision({"person_score": True, "person": 3, "personal": "yes"}) == {
         k: None for k in V.DECISION_FIELDS}
 

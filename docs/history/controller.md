@@ -654,6 +654,20 @@ after; not while a voice turn or a ringing timer owns the ring
   `hass.entities`. HA's registry and `assist_satellite/get_configuration` were
   correct throughout; a refresh fixed it.
 
+- 2026-12-04 (HV-80, home-voice-hub#253): a personal wake phrase ("Hey Grok")
+  followed by a pause got no reply. Its classifier crosses early in the last
+  word, so the session (WakeLead 260 ms before the crossing) began "Hey G-" +
+  "-rok" at about -20 dBFS; HA's VAD heard the word, ended the turn ~1 s
+  later, and STT came back empty (phantom/false_talk). The controller showed
+  no ring until after the Dell's 0.5-1.5 s check, so people waited for it and
+  the pause ended the turn. The Dell scored a pre-roll that ended mid-word
+  (0.0003-0.15 there vs 0.99 on the Dot). Fix: em_listen.PersonalTailTrim cuts
+  the lead and the word's tail for personal sessions only (cut at the first
+  quiet run or dip, earliest wins, capped by personal_tail_max_ms 600); the
+  ring lights at the crossing, the sound stays on listen_ack; the check gets
+  up to 500 ms after the crossing inside its budget. Hey Leo's path is pinned
+  byte-for-byte (tests/test_hv80_personal_ring.py).
+
 ### HA entities beyond the voice satellite
 
 Both are advertised **only when the device declares the capability** — an

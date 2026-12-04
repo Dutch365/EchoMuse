@@ -189,6 +189,22 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## 2.27.2-hv080
+
+House build (Dutch365/home-voice-hub#253): every personal wake phrase now works like Hey Leo. Controller only; no firmware update. Pair with leo_wakeverify 0.3.13 for the full fix; an older checker ignores the new fields.
+
+### Fixed
+
+- **"Hey Grok", then a pause, then a command got no reply.** A personal phrase fires before its last word ends, so its turn started with the rest of the wake word, Home Assistant heard that, and the turn ended empty in the pause. The turn now starts after the wake word: at the first pause after it, never later than `personal_tail_max_ms` past the moment it fired. A command run straight on ("Hey Grok, turn on the lights") keeps its first word. Applies to every personal phrase, not only Hey Grok.
+- **The ring now lights the moment a personal phrase is heard**, as it does for Hey Leo; the wake sound still waits for the voice check. A rejected wake (TV, wrong person) shows the ring briefly and goes dark with no sound, which is what a rejected Hey Leo does. Nothing is sent to Home Assistant before the check accepts.
+- **The voice check hears the whole phrase.** It used to get audio that ended mid-word; it now also gets up to 500 ms after that, inside the same time limit. The request carries `post_ms` and `budget_ms`.
+
+### Added
+
+- Add-on options `personal_tail_max_ms` (default 600, 0–1200; 0 turns the trim off) and `personal_ring_early` (default on).
+- One line per personal wake in `/share/leo/logs/personal-wake.jsonl` (what was cut, how long the check took, the decision). Hey Leo writes none.
+- Rollback: `personal_tail_max_ms` 0 and `personal_ring_early` off is 2.27.1-hv063's behaviour; or reinstall 2.27.1-hv063.
+
 ## 2.27.1-hv063
 
 House build (Dutch365/home-voice-hub#227): personal wake words beside Hey Leo. Pair with firmware built with the `-hv063` suffix; older firmware ignores the new setting and behaves as before. With `owwExtraModels` empty, the default, nothing changes.

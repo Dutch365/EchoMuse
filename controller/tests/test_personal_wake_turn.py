@@ -10,6 +10,12 @@ control message each Echo is sent:
 - rejected, for every reason: listen_close and nothing else — no listen_ack,
   no ring, no led message at all, no cue, no turn;
 - Hey Leo, beside it: exactly the path it always took.
+
+HV-80: with `personal_ring_early` on (the default) a personal phrase rings at
+the crossing as Hey Leo does, and a reject clears that ring
+(tests/test_hv80_personal_ring.py). The ring assertions here pin the
+behaviour before HV-80, which `personal_ring_early` false restores: they run
+under the `late_ring` fixture.
 """
 
 import asyncio
@@ -154,6 +160,12 @@ def env(monkeypatch):
     return timeline, state
 
 
+@pytest.fixture
+def late_ring(monkeypatch):
+    """personal_ring_early false: the HV-63 ring rules, exactly."""
+    monkeypatch.setenv("PERSONAL_RING_EARLY", "0")
+
+
 def _wake(timeline, *pairs):
     async def go():
         em_state.devices["bystander"] = _device([], "bystander")
@@ -165,7 +177,7 @@ def _wake(timeline, *pairs):
 
 # ── Accepted ─────────────────────────────────────────────────────────────────
 
-def test_an_accepted_personal_wake_acks_after_the_check_then_rings(env):
+def test_an_accepted_personal_wake_acks_after_the_check_then_rings(env, late_ring):
     timeline, state = env
     d = _device(timeline)
     _wake(timeline, (d, {"model": "hey_princess_mermaid"}))
@@ -177,7 +189,8 @@ def test_an_accepted_personal_wake_acks_after_the_check_then_rings(env):
     payload, timeout_s = state["posts"][0]
     assert (payload["model"], payload["phrase"], payload["personal"]) == \
         ("hey_princess_mermaid", "hey princess mermaid", "1")
-    assert timeout_s == 1.5
+    # HV-80 A3: the request's timeout is what is left of 1.5s since the wake.
+    assert 0.5 < timeout_s <= 1.5
     # The turn records the model that FIRED, not the device's Hey Leo.
     assert state["turn_wake"][0]["model"] == "hey_princess_mermaid"
     assert state["turn_wake"][0]["phrase"] == "hey princess mermaid"
@@ -203,7 +216,7 @@ SILENT = ["listen_close:rejected"]
     asyncio.TimeoutError, aiohttp.ClientError,
     {"nonsense": 1},
 ])
-def test_a_rejected_personal_wake_shows_and_plays_nothing(env, verdict):
+def test_a_rejected_personal_wake_shows_and_plays_nothing(env, late_ring, verdict):
     timeline, state = env
     state["verdict"] = verdict
     d = _device(timeline)
@@ -213,7 +226,7 @@ def test_a_rejected_personal_wake_shows_and_plays_nothing(env, verdict):
     assert d.last_wake is None
 
 
-def test_no_checker_configured_rejects_a_personal_wake(env, monkeypatch):
+def test_no_checker_configured_rejects_a_personal_wake(env, late_ring, monkeypatch):
     timeline, state = env
     monkeypatch.setattr(em_wakeverify, "_cached", em_wakeverify.Settings(url=""))
     _wake(timeline, (_device(timeline), {"model": "hey_princess_mermaid"}))
@@ -221,14 +234,14 @@ def test_no_checker_configured_rejects_a_personal_wake(env, monkeypatch):
     assert state["posts"] == []
 
 
-def test_a_personal_wake_with_no_clip_is_rejected(env):
+def test_a_personal_wake_with_no_clip_is_rejected(env, late_ring):
     timeline, state = env
     _wake(timeline, (_device(timeline), {"model": "hey_princess_mermaid", "preroll": None}))
     assert [k for k in _kinds(timeline) if not k.startswith("claim")] == SILENT
     assert state["posts"] == []
 
 
-def test_a_rejected_personal_wake_with_no_ha_shows_no_cue_either(env):
+def test_a_rejected_personal_wake_with_no_ha_shows_no_cue_either(env, late_ring):
     timeline, state = env
     state["serves"] = False
     state["verdict"] = {"accept": False}
@@ -236,7 +249,7 @@ def test_a_rejected_personal_wake_with_no_ha_shows_no_cue_either(env):
     assert [k for k in _kinds(timeline) if not k.startswith("verify")] == SILENT
 
 
-def test_an_accepted_personal_wake_with_no_ha_lights_then_stands_down(env):
+def test_an_accepted_personal_wake_with_no_ha_lights_then_stands_down(env, late_ring):
     timeline, state = env
     state["serves"] = False
     _wake(timeline, (_device(timeline), {"model": "hey_princess_mermaid"}))
@@ -246,7 +259,7 @@ def test_an_accepted_personal_wake_with_no_ha_lights_then_stands_down(env):
         "the Echo drew no ring, so the stand-down lights it before the cue"
 
 
-def test_a_personal_wake_that_cedes_clears_nothing(env):
+def test_a_personal_wake_that_cedes_clears_nothing(env, late_ring):
     timeline, state = env
     state["winner"] = "kitchen"
     _wake(timeline, (_device(timeline), {"model": "hey_princess_mermaid"}))

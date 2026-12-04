@@ -190,7 +190,7 @@ def personal_verdict(body) -> bool:
 # The fields of the checker's answer a log line may carry. No audio, no
 # tokens, no addresses: the person is a voice-ID key, the rest numbers.
 DECISION_FIELDS = ("phrase", "personal", "person", "person_score",
-                   "person_margin", "person_ok", "why")
+                   "person_margin", "person_ok", "why", "lock_rule")
 
 # device_id -> the last answer's DECISION_FIELDS, for the log and the tests.
 last_decision: dict[str, dict] = {}
@@ -256,17 +256,52 @@ def _note_explicit(device_id: str, gen: int | None) -> None:
         _accept_gen[device_id] = _gen.get(device_id, 0) if gen is None else gen
 
 
+def budget_left_s(cfg: Settings, t0: float | None) -> float:
+    """What is left of the personal check's budget, whose clock starts at
+    the wake event (HV-80 A3), not at the POST."""
+    if t0 is None:
+        return cfg.personal_timeout_s
+    return cfg.personal_timeout_s - (asyncio.get_event_loop().time() - t0)
+
+
 async def check(cfg: Settings, *, device_id: str, score, rms, pcm: bytes,
                 post=None, gen: int | None = None, model: str | None = None,
-                phrase: str = "", personal: bool = False) -> bool:
+                phrase: str = "", personal: bool = False,
+                post_audio=None, t0: float | None = None) -> bool:
     """POST one clip. Empty URL accepts without a request — except for a
-    personal phrase, which no checker can vouch for and is rejected."""
+    personal phrase, which no checker can vouch for and is rejected.
+
+    HV-80 A3, personal only: `post_audio` (a coroutine function) collects up
+    to 500 ms of session audio after the crossing, appended to the pre-roll
+    so the checker hears the whole phrase; the POST says how much
+    (`post_ms`) and how long it has left (`budget_ms`), and the request's
+    own timeout is what remains of the budget since the wake (`t0`)."""
     if not cfg.enabled:
         if personal:
             return _fallback(cfg, device_id, "no checker configured", personal)
         return True
     if personal and not pcm:
         return _fallback(cfg, device_id, "no clip", personal)
+    extra = {}
+    if personal and (post_audio is not None or t0 is not None):
+        tail = b""
+        if post_audio is not None:
+            try:
+                tail = await post_audio() or b""
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("wake verify: post-crossing audio")
+                tail = b""
+        pcm = pcm + tail
+        post_ms = (len(tail) // 2) * 1000 // em_wake_samples.SAMPLE_RATE
+        left = budget_left_s(cfg, t0)
+        extra = {"post_ms": post_ms, "budget_ms": max(0, int(left * 1000))}
+        task = asyncio.current_task()
+        if task is not None:
+            task.em_post_ms = post_ms  # type: ignore[attr-defined]
+        if left <= 0:
+            return _fallback(cfg, device_id, "timeout", personal)
     post = post_json if post is None else post
     wav = em_wake_samples.encode_wav(pcm) if pcm else b""
     payload = {
@@ -280,8 +315,11 @@ async def check(cfg: Settings, *, device_id: str, score, rms, pcm: bytes,
         "model": primary_model(device_id) if model is None else model,
         "phrase": phrase or "",
         "personal": "1" if personal else "0",
+        **extra,
     }
     timeout_s = cfg.personal_timeout_s if personal else cfg.timeout_s
+    if extra:
+        timeout_s = extra["budget_ms"] / 1000.0
     try:
         status, body = await post(cfg.url, payload, timeout_s)
     except asyncio.TimeoutError:
@@ -341,7 +379,8 @@ def pcm_for_check(controller_pcm: bytes, dev_wake, source: str) -> bytes:
 def begin(*, device_id: str, score, rms, pcm: bytes, streaming: bool | None,
           has_session: bool = False, device_clip: bool = False,
           cfg: Settings | None = None, post=None, model: str | None = None,
-          phrase: str = "", personal: bool = False) -> asyncio.Task | None:
+          phrase: str = "", personal: bool = False, post_audio=None,
+          t0: float | None = None) -> asyncio.Task | None:
     """Start the check, or return None when this wake must not be sent.
 
     ``device_clip`` is a private (or otherwise non-streaming) wake that
@@ -359,7 +398,8 @@ def begin(*, device_id: str, score, rms, pcm: bytes, streaming: bool | None,
             return None
     task = asyncio.create_task(check(
         cfg, device_id=device_id, score=score, rms=rms, pcm=pcm, post=post,
-        gen=gen, model=model, phrase=phrase, personal=personal))
+        gen=gen, model=model, phrase=phrase, personal=personal,
+        post_audio=post_audio if personal else None, t0=t0 if personal else None))
     task.em_device_id = device_id  # type: ignore[attr-defined]
     task.em_personal = personal  # type: ignore[attr-defined]
     _inflight[device_id] = task

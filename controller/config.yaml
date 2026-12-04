@@ -3,7 +3,7 @@ name: "EchoMuse"
 # derives from the controller-v* tag (controller-v2.18.0 -> 2.18.0). Bump
 # both together: Supervisor pulls `image:version`, so a version with no
 # matching tag on GHCR fails to install.
-version: "2.27.1-hv063"
+version: "2.27.2-hv080"
 # Pull the published multi-arch image rather than building on the user's
 # machine. Without this Supervisor builds from this directory's Dockerfile,
 # which downloads a few hundred MB on whatever the user runs Home Assistant
@@ -225,6 +225,14 @@ options:
   # stands for (sent to the checker and to Home Assistant) and can turn one
   # off. Which phrases an Echo listens for is the owwExtraModels config key.
   personal_wake_words: "[]"
+  # HV-80: how far past the crossing a personal wake's tail may be cut, so
+  # the turn starts after the wake word as it does for Hey Leo. 0 turns the
+  # trim off (the HV-63 behaviour).
+  personal_tail_max_ms: 600
+  # HV-80: light the listening ring the moment a personal phrase is heard,
+  # as for Hey Leo; the wake sound still waits for the check. false lights
+  # it only after the check (the HV-63 behaviour).
+  personal_ring_early: true
   # Shared with the add-on that installs a wake model on chosen Dots.
   # Empty disables POST /api/internal/oww_install. The value is compared
   # and then discarded; it is not logged and it does not grant any other
@@ -295,5 +303,7 @@ schema:
   wake_verify_on_error: "list(accept|reject)"
   wake_verify_personal_timeout_ms: "int(300,2500)"
   personal_wake_words: "str?"
+  personal_tail_max_ms: "int(0,1200)"
+  personal_ring_early: "bool"
   internal_install_secret: "password?"
   ha_volume_law: "list(legacy|stock)"

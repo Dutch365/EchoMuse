@@ -52,12 +52,17 @@ def test_every_fork_main_option_survives():
 
 def test_house_version_and_new_keys():
     cfg = _config()
-    assert cfg["version"] == "2.27.1-hv063"
+    assert cfg["version"] == "2.27.2-hv080"
     assert cfg["options"]["ha_volume_law"] == "legacy"
     assert cfg["schema"]["ha_volume_law"] == "list(legacy|stock)"
     assert cfg["options"]["internal_install_secret"] == ""
     assert cfg["schema"]["internal_install_secret"] == "password?"
-    assert "## 2.27.1-hv063" in (CONTROLLER / "CHANGELOG.md").read_text()
+    assert "## 2.27.2-hv080" in (CONTROLLER / "CHANGELOG.md").read_text()
+    # HV-80: a personal phrase runs Hey Leo's pipeline; both switch back.
+    assert cfg["options"]["personal_tail_max_ms"] == 600
+    assert cfg["schema"]["personal_tail_max_ms"] == "int(0,1200)"
+    assert cfg["options"]["personal_ring_early"] is True
+    assert cfg["schema"]["personal_ring_early"] == "bool"
 
 
 def test_share_is_mapped_writable():

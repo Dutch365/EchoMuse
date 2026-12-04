@@ -246,12 +246,41 @@ timeout, an error, a bad answer, a wake with no pre-roll, and no checker
 configured at all. The house wake word keeps its own timeout and its
 `WAKE_VERIFY_ON_ERROR`.
 
+**A personal phrase runs the house word's pipeline (HV-80).** It differs only
+in its word, its person's voice lock and what Home Assistant's side does with
+it; everything here is keyed on the `personal` flag, never on a phrase.
+
+- **Ring at the crossing, sound on the ack.** The Echo draws no ring at a
+  personal phrase's crossing, so the controller lights it as soon as the wake
+  arrives, before arbitration and the check (`personal_ring_early`, default
+  on). The wake sound stays on `listen_ack`, exactly as for Hey Leo, so a
+  rejected wake never beeps.
+- **The check hears the whole phrase.** It gets the pre-roll plus up to
+  500 ms of session audio after the crossing (`SessionRouter.peek`, never
+  consumed), and the POST says how much (`post_ms`) and how much of
+  `WAKE_VERIFY_PERSONAL_TIMEOUT_MS` is left (`budget_ms`). The budget's clock
+  starts at the wake, so wait plus check stays inside the Echo's 3 s ack clock
+  and the router's 3 s hold.
+- **The turn starts after the wake word.** A personal classifier crosses early
+  in its last word, and the session (opened `WakeLead` before the crossing)
+  would start with "Hey G-" and "-rok"; HA's VAD heard that word and ended the
+  turn on the pause after it. An accepted personal session drops its 4 lead
+  frames (only when the firmware's pad proves all four came through) and then
+  everything up to the first pause after the word: a quiet run of 120 ms, or
+  a 30 ms dip 10 dB under the word's peak, whichever comes first, so a
+  command run straight on keeps its first word. Never more than
+  `personal_tail_max_ms` (600) past the crossing; 0 turns this off. The held
+  backlog and the live frames share one trim per session, held by the router
+  and dropped when the session closes.
+
 A rejected personal wake is silent. The controller closes the session
-(`listen_close` `rejected`) and sends nothing else: no `listen_ack`, so no
-wake sound; no ring, because the Echo draws none at a personal phrase's
-crossing and the controller lights it only after accepting; no Home Assistant
-turn. Music is not ducked for it either. An accepted one is acked, and then
-looks and sounds like any wake.
+(`listen_close` `rejected`), clears the ring it lit, and sends nothing else:
+no `listen_ack`, so no wake sound; no Home Assistant turn; nothing leaves the
+room past the checker. Music is not ducked for it either. So a TV or the
+wrong person shows a brief ring and no sound, as a Hey Leo rejected by the
+checker does. A cede or a no-HA stand-down clears it the same way. An accepted
+one is acked, and then looks and sounds like any wake. With
+`personal_ring_early` off the ring comes only after the accept (HV-63).
 
 A personal phrase never barges in. Heard while a reply is still in the
 classifier's window, the Echo reports it only as a shadow crossing; heard

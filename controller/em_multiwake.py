@@ -10,9 +10,11 @@ default) nothing here changes what the controller does.
 
 A PERSONAL phrase belongs to one person. Its wake is accepted only when the
 wake check (`em_wakeverify`) says that person said it, and every failure of
-that check rejects, silently: no listen_ack, no wake sound, no ring, no turn.
-The Echo draws no ring for it at the crossing; the ring comes from the turn,
-after the check. It never barges in over a reply.
+that check rejects, silently: no listen_ack, no wake sound, no turn. The Echo
+draws no ring for it at the crossing; since HV-80 the controller lights one
+as soon as the wake arrives, as the Echo does for Hey Leo, and a reject clears
+it (`personal_ring_early` false: the ring comes after the check, as in HV-63).
+It never barges in over a reply.
 
 This module holds what the rest of the controller asks about a wake:
 
@@ -33,14 +35,17 @@ This module holds what the rest of the controller asks about a wake:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import em_arbiter
 import em_config_types
+import em_listen
 import em_oww_models
 import em_state
 import em_wakeverify
@@ -399,3 +404,136 @@ async def closed_unless_vouched(device, session, wake: Wake, verify) -> bool:
     await device.listen_close(session, "rejected")
     log.info(f"[{device.device_id}] personal wake rejected (no HA either) — silent")
     return True
+
+
+# ── HV-80: a personal phrase runs Hey Leo's pipeline ─────────────────────────
+#
+# A personal phrase differs from Hey Leo only in its word, its person's lock
+# and what home-voice-hub does with it. Everything here is keyed on the
+# wake's `personal` flag (owwExtraModels personal=true, or a catalogue
+# entry), never on a phrase or a model name. Hey Leo never reaches it.
+
+ENV_TAIL_MAX = "PERSONAL_TAIL_MAX_MS"
+DEFAULT_TAIL_MAX_MS = 600
+TAIL_MAX_MS_MAX = 1200
+ENV_RING_EARLY = "PERSONAL_RING_EARLY"
+ENV_LOG = "EM_PERSONAL_WAKE_LOG"
+DEFAULT_LOG = "/share/leo/logs/personal-wake.jsonl"
+
+
+def tail_max_ms(env: Mapping[str, str] | None = None) -> int:
+    """`personal_tail_max_ms`: how far past the crossing a personal wake's
+    tail may be cut (A1). 0 is the behaviour before HV-80: no trim at all."""
+    env = os.environ if env is None else env
+    raw = str(env.get(ENV_TAIL_MAX, "") or "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_TAIL_MAX_MS
+    except ValueError:
+        value = DEFAULT_TAIL_MAX_MS
+    return min(TAIL_MAX_MS_MAX, max(0, value))
+
+
+def ring_early(env: Mapping[str, str] | None = None) -> bool:
+    """`personal_ring_early`: light the listening ring at the crossing, as
+    the Echo does for Hey Leo (A2). Off is the behaviour before HV-80."""
+    env = os.environ if env is None else env
+    return str(env.get(ENV_RING_EARLY, "1") or "1").strip().lower() not in (
+        "0", "false", "no", "off")
+
+
+def arm_tail_trim(device, session: int, wake: Wake):
+    """Route a personal session's audio through a tail trim (A1), held on
+    the device's router under this session so the held backlog and the live
+    frames share one state, dropped when the session closes. None (routed as
+    ever) for Hey Leo, and for `personal_tail_max_ms` 0."""
+    max_ms = tail_max_ms()
+    if not wake.personal or max_ms <= 0:
+        return None
+    trim = em_listen.PersonalTailTrim(
+        em_listen.floor_db(getattr(device, "noise_floor", 0.0)), max_ms)
+    device.listen_router.set_trim(session, trim)
+    return trim
+
+
+async def post_crossing_audio(router, session: int, wait_s: float, *,
+                              poll_s: float = 0.02) -> bytes:
+    """Up to 500 ms of a personal wake's session audio after the crossing,
+    for its check (A3): returns once frames [4, 4 + 7) are held, the
+    session has closed, or `wait_s` has passed, whichever is first. Never
+    takes a frame from the router: the turn still gets all of them."""
+    loop = asyncio.get_event_loop()
+    deadline = loop.time() + max(0.0, wait_s)
+    while True:
+        frames = router.peek(session)
+        lead = em_listen.lead_frames(frames[0]) if frames else 0
+        lead = lead or em_listen.PERSONAL_LEAD_FRAMES - 1
+        if (len(frames) >= lead + em_listen.POST_CHECK_FRAMES
+                or router.is_closed(session) or loop.time() >= deadline):
+            return em_listen.post_crossing_pcm(frames)
+        await asyncio.sleep(min(poll_s, max(0.0, deadline - loop.time())))
+
+
+class PersonalWakeRow:
+    """One JSON line per personal wake (A4), written once with its decision.
+    No audio, no addresses, no tokens: ids, numbers and reasons. Hey Leo's
+    wake gets one too, so callers need no guard, and it never writes."""
+
+    def __init__(self, device, ev: Mapping, wake: Wake, ring: str):
+        self.t0 = ev.get("arrived")
+        self.written = not wake.personal
+        self.row = {
+            "ts": round(time.time(), 3), "kind": "personal_wake",
+            "device": getattr(device, "device_id", "") or "",
+            "room": getattr(device, "label", "") or "",
+            "id": next((p.id for p in catalogue() if p.model == wake.model), "")
+            if wake.personal else "",
+            "model": wake.model, "phrase": wake.phrase,
+            "score": None if ev.get("score") is None else round(float(ev["score"]), 4),
+            "lead_ms_dropped": 0, "tail_ms_dropped": 0, "cut": "off",
+            "post_ms": None, "verify_ms": None, "ack_ms": None, "ring": ring,
+            "decision": None, "why": None,
+        }
+
+    def since_wake_ms(self) -> int | None:
+        if self.t0 is None:
+            return None
+        return int(round((asyncio.get_event_loop().time() - self.t0) * 1000))
+
+    def note_verify(self, task) -> None:
+        self.row["verify_ms"] = self.since_wake_ms()
+        post = getattr(task, "em_post_ms", None)
+        self.row["post_ms"] = post if isinstance(post, int) else None
+
+    def note_ack(self) -> None:
+        self.row["ack_ms"] = self.since_wake_ms()
+
+    def note_trim(self, trim) -> None:
+        if trim is None:
+            return
+        self.row["lead_ms_dropped"] = trim.lead_ms
+        self.row["tail_ms_dropped"] = trim.dropped_ms
+        self.row["cut"] = trim.cut or "pending"
+
+    def write(self, decision: str, why: str = "", path: str | None = None) -> None:
+        if self.written:
+            return
+        self.written = True
+        self.row["decision"], self.row["why"] = decision, why or None
+        append_row(self.row, os.environ.get(ENV_LOG, DEFAULT_LOG) if path is None else path)
+
+
+def append_row(record: dict, path: str | None) -> None:
+    """em_arbiter.append_decision's pattern: a log line always, the file
+    only when its directory exists, and a failed write is a warning."""
+    line = json.dumps(record, separators=(",", ":"), default=str)
+    log.info("personal-wake %s", line)
+    if not path:
+        return
+    try:
+        parent = os.path.dirname(path)
+        if parent and not os.path.isdir(parent):
+            return
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        log.warning("personal-wake log was not written")

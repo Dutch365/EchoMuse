@@ -97,6 +97,8 @@ OPTION_ENV_VARS = {
     "wake_verify_on_error": "WAKE_VERIFY_ON_ERROR",
     "wake_verify_personal_timeout_ms": "WAKE_VERIFY_PERSONAL_TIMEOUT_MS",
     "personal_wake_words": "PERSONAL_WAKE_WORDS",
+    "personal_tail_max_ms": "PERSONAL_TAIL_MAX_MS",
+    "personal_ring_early": "PERSONAL_RING_EARLY",
     "internal_install_secret": "INTERNAL_INSTALL_SECRET",
     "ha_volume_law": "HA_VOLUME_LAW",
 }
