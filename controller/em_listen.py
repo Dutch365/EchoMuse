@@ -25,9 +25,12 @@ Three pieces:
 
 from __future__ import annotations
 
+import array
 import base64
+import math
 import os
 import struct
+import sys
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -245,6 +248,219 @@ def build_frame(session: int, seq: int, pcm: bytes) -> bytes:
     return _HEADER.pack(FRAME_TYPE, session, seq & 0xFFFF) + pcm
 
 
+# ── A personal wake's tail (HV-80 A1) ───────────────────────────────────────
+#
+# A personal phrase's classifier crosses early in its last word, so a session
+# opened WakeLead before the crossing starts with "Hey G-" and runs on through
+# "-rok". Home Assistant's VAD hears that word, ends the turn on the pause
+# after it, and STT comes back empty. Hey Leo crosses at the word's end and is
+# not touched here (tail_discard above stays as it is).
+
+# fw listen.Gate.Open starts a session n = ceil(WakeLead / 80ms) = 4 frames
+# back from the crossing frame, counting the crossing frame itself
+# (start = cross + 1 - n), and silences the first pad = (4 x 80 - 260) ms of
+# the first one. Tied to device/internal/listen/listen.go WakeLead (260ms),
+# FrameBytes (2560) and frameDur (80ms); change them together.
+PERSONAL_LEAD_FRAMES = 4
+LEAD_PAD_BYTES = (PERSONAL_LEAD_FRAMES * 80 - 260) * 32
+SAMPLE_RATE = 16000
+_WIN = SAMPLE_RATE // 100          # 10 ms windows
+QUIET_RUN_WINDOWS = 12             # >= 120 ms below floor + 6 dB
+DIP_WINDOWS = 3                    # >= 30 ms at least 10 dB under the peak
+DIP_DB = 10.0
+FLOOR_MARGIN_DB = 6.0
+FLOOR_MIN_DB = -60.0
+# The audio past the crossing the personal check gets (A3), and the frames
+# that holds once the lead is passed: [4, 4 + 7).
+POST_CHECK_MS = 500
+POST_CHECK_FRAMES = 7
+
+
+def lead_frames(first: bytes | None) -> int:
+    """How many of a session's first frames are lead (before or at the
+    crossing), when that is known; 0 when it is not.
+
+    The pad the firmware zeroes is its signature that the whole lead came
+    through. With the ring cleared under 260 ms before the wake (start < 0)
+    the firmware sends fewer lead frames and no pad, and the controller is
+    not told how many: then nothing is dropped as lead, so audio after the
+    crossing is never mistaken for it.
+    """
+    if not first or len(first) < LEAD_PAD_BYTES or any(first[:LEAD_PAD_BYTES]):
+        return 0
+    return PERSONAL_LEAD_FRAMES
+
+
+def post_crossing_pcm(frames: list[bytes], max_ms: int = POST_CHECK_MS) -> bytes:
+    """Session audio after the crossing, at most `max_ms`, from held frames.
+
+    With the lead unknown, the first PERSONAL_LEAD_FRAMES - 1 frames are
+    skipped: the crossing frame is at most that far in, so nothing before
+    the crossing (already in the pre-roll) is sent twice.
+    """
+    if not frames:
+        return b""
+    skip = lead_frames(frames[0]) or PERSONAL_LEAD_FRAMES - 1
+    pcm = b"".join(frames[skip:])
+    return pcm[: max(0, max_ms) * SAMPLE_RATE // 1000 * 2 & ~1]
+
+
+def floor_db(noise_floor) -> float:
+    """The trim's floor: twice the Echo's noise floor (RMS 0..1) in dBFS,
+    never under FLOOR_MIN_DB."""
+    try:
+        nf = float(noise_floor or 0.0)
+    except (TypeError, ValueError):
+        nf = 0.0
+    if nf <= 0:
+        return FLOOR_MIN_DB
+    return max(FLOOR_MIN_DB, 20.0 * math.log10(2.0 * nf))
+
+
+def _window_db(pcm: bytes) -> float:
+    samples = array.array("h")
+    samples.frombytes(pcm[: len(pcm) & ~1])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    if not samples:
+        return -120.0
+    acc = sum(x * x for x in samples) / len(samples)
+    if acc <= 0:
+        return -120.0
+    return 10.0 * math.log10(acc / (32768.0 * 32768.0))
+
+
+class PersonalTailTrim:
+    """
+    Drops a personal wake's lead and the rest of its wake word from the
+    session audio, so the turn starts in the quiet after it (HV-80 A1).
+
+    Fed every session frame in order (`feed`), it returns what may reach the
+    turn: nothing until the cut is found, then everything from the cut on.
+    Frame sizes are kept; a cut inside a frame zeroes the samples before it,
+    as the firmware pads its first frame.
+
+    After the lead, the wake word ends at the first 10 ms window under
+    floor + 6 dB or 10 dB under the running peak (the "-rok"). The cut is the
+    EARLIEST of: the start of the first quiet run (>= 120 ms under
+    floor + 6 dB), or the first dip (>= 30 ms 10 dB under that peak). A dip
+    before a word is never skipped to reach a later quiet run, or "Hey Grok,
+    turn on the lights" would lose "turn". Neither inside `max_ms`: the
+    quietest 30 ms inside it. `max_ms` 0 passes everything through untouched.
+    """
+
+    def __init__(self, floor: float, max_ms: int, lead_frames: int = PERSONAL_LEAD_FRAMES):
+        self.floor = float(floor)
+        self.max_ms = max(0, int(max_ms))
+        self.max_lead = max(0, int(lead_frames))
+        self.cut: str | None = "off" if self.max_ms == 0 else None
+        self.lead_ms = 0
+        self.dropped_ms = 0
+        self._lead_left: int | None = None
+        self._held: list[bytes] = []
+        self._held_samples = 0
+        self._pending = b""          # samples not yet a whole window
+        self._db: list[float] = []
+        self._peak = -120.0
+        self._end: int | None = None
+        self._quiet_start: int | None = None
+        self._dip_start: int | None = None
+        self._dip_found: int | None = None
+
+    @property
+    def done(self) -> bool:
+        return self.cut is not None
+
+    def feed(self, pcm: bytes) -> bytes:
+        return b"".join(self.feed_frames(pcm))
+
+    def feed_frames(self, pcm: bytes) -> list[bytes]:
+        """What of the audio so far may pass now, as whole frames."""
+        if self.cut is not None and not self._held:
+            return [pcm]
+        if self._lead_left is None:
+            self._lead_left = min(self.max_lead, lead_frames(pcm))
+        if self._lead_left > 0:
+            self._lead_left -= 1
+            self.lead_ms += (len(pcm) // 2) * 1000 // SAMPLE_RATE
+            return []
+        self._held.append(pcm)
+        self._held_samples += len(pcm) // 2
+        self._pending += pcm
+        while len(self._pending) >= _WIN * 2 and self.cut is None:
+            self._step(_window_db(self._pending[: _WIN * 2]))
+            self._pending = self._pending[_WIN * 2:]
+        if self.cut is None:
+            return []
+        return self._release()
+
+    def _step(self, db: float) -> None:
+        i = len(self._db)
+        self._db.append(db)
+        quiet_db = self.floor + FLOOR_MARGIN_DB
+        cap_w = self.max_ms // 10
+        if self._end is None:
+            self._peak = max(self._peak, db)
+            if db < quiet_db or db <= self._peak - DIP_DB:
+                self._end = i
+        if self._end is not None:
+            quiet = db < quiet_db
+            dip = db <= self._peak - DIP_DB
+            self._quiet_start = (self._quiet_start if self._quiet_start is not None else i) \
+                if quiet else None
+            self._dip_start = (self._dip_start if self._dip_start is not None else i) \
+                if dip else None
+            if self._quiet_start is not None and i - self._quiet_start + 1 >= QUIET_RUN_WINDOWS \
+                    and (self._dip_found is None or self._quiet_start <= self._dip_found):
+                self._decide(self._quiet_start, "quiet")
+                return
+            if self._dip_found is None and self._dip_start is not None \
+                    and i - self._dip_start + 1 >= DIP_WINDOWS:
+                self._dip_found = self._dip_start
+            if self._dip_found is not None and (self._quiet_start is None
+                                                or self._quiet_start > self._dip_found):
+                # No quiet run that began earlier is still open to win.
+                self._decide(self._dip_found, "dip")
+                return
+        if i + 1 >= cap_w:
+            if self._dip_found is not None:
+                self._decide(self._dip_found, "dip")
+            else:
+                self._decide(self._quietest(cap_w), "cap")
+
+    def _quietest(self, cap_w: int) -> int:
+        span = self._db[:cap_w]
+        if len(span) < DIP_WINDOWS:
+            return 0
+        best, best_at = None, 0
+        for j in range(len(span) - DIP_WINDOWS + 1):
+            e = sum(10 ** (d / 10.0) for d in span[j:j + DIP_WINDOWS])
+            if best is None or e < best:
+                best, best_at = e, j
+        return best_at
+
+    def _decide(self, window: int, how: str) -> None:
+        self.cut = how
+        self._cut_sample = window * _WIN
+        self.dropped_ms = window * 10
+
+    def _release(self) -> list[bytes]:
+        out, at = [], 0
+        for pcm in self._held:
+            n = len(pcm) // 2
+            if at + n <= self._cut_sample:
+                pass
+            elif at >= self._cut_sample:
+                out.append(pcm)
+            else:
+                keep = bytearray(pcm)
+                keep[: (self._cut_sample - at) * 2] = bytes((self._cut_sample - at) * 2)
+                out.append(bytes(keep))
+            at += n
+        self._held, self._pending = [], b""
+        return out
+
+
 # ── Routing ──────────────────────────────────────────────────────────────────
 
 @dataclass
@@ -269,13 +485,14 @@ class SessionRouter:
         self.active: int | None = None
         self._pending: dict[int, _Pending] = {}
         self._closed: list[int] = []
+        self._trims: dict[int, PersonalTailTrim] = {}
         self.dropped = 0          # frames discarded: closed or expired
 
     def frame(self, session: int, pcm: bytes, now: float) -> list[bytes]:
         """Route one frame; returns what to deliver now (0 or 1 chunks)."""
         self._expire(now)
         if session == self.active:
-            return [pcm]
+            return self._trimmed(session, [pcm]) if self._trims else [pcm]
         if session in self._closed:
             self.dropped += 1
             return []
@@ -297,9 +514,11 @@ class SessionRouter:
         self._expire(now)
         if self.active is not None and self.active != session:
             self._remember_closed(self.active)
+            self._trims.pop(self.active, None)
         self.active = session
         p = self._pending.pop(session, None)
-        return p.frames if p else []
+        frames = p.frames if p else []
+        return self._trimmed(session, frames) if self._trims else frames
 
     def close(self, session: int | None = None) -> int | None:
         """Close `session` (or the active one). Returns what was closed."""
@@ -308,11 +527,37 @@ class SessionRouter:
             return None
         if target == self.active:
             self.active = None
+        self._trims.pop(target, None)
         p = self._pending.pop(target, None)
         if p:
             self.dropped += len(p.frames)
         self._remember_closed(target)
         return target
+
+    def peek(self, session: int) -> list[bytes]:
+        """The frames held for a session not yet opened, oldest first, left
+        where they are (HV-80 A3: the personal check reads past the crossing
+        while the session still waits for its accept). [] when none."""
+        p = self._pending.get(session)
+        return list(p.frames) if p else []
+
+    def set_trim(self, session: int, trim: "PersonalTailTrim") -> None:
+        """Pass `session`'s frames through `trim` from now on: the held ones
+        at `open`, the live ones in `frame`, one state for both. Dropped
+        when the session closes. A session with no trim is routed as ever."""
+        self._trims[session] = trim
+
+    def trim_of(self, session: int) -> "PersonalTailTrim | None":
+        return self._trims.get(session)
+
+    def _trimmed(self, session: int, frames: list[bytes]) -> list[bytes]:
+        trim = self._trims.get(session)
+        if trim is None:
+            return frames
+        out: list[bytes] = []
+        for pcm in frames:
+            out.extend(trim.feed_frames(pcm))
+        return out
 
     def is_closed(self, session: int) -> bool:
         """True if `session` has ended, here or on the Echo."""
@@ -333,6 +578,7 @@ class SessionRouter:
         for s in [s for s, p in self._pending.items()
                   if now - p.first_seen > PENDING_MAX_S]:
             self.dropped += len(self._pending.pop(s).frames)
+            self._trims.pop(s, None)
             self._remember_closed(s)
 
 
