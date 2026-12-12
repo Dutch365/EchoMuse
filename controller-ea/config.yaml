@@ -81,8 +81,11 @@ environment:
 # which is all this needs — we copy the file, never write it.
 map:
   - type: ssl
-  # Stage install writes wake-arbitration.jsonl under /share/leo/logs.
+  # Stage install writes wake-arbitration.jsonl and personal-wake.jsonl under
+  # /share/leo/logs. Supervisor maps share read-only unless told otherwise
+  # (HV-114: every write failed with EROFS from the hv-084 catch-up on).
   - type: share
+    read_only: false
 
 options:
   server_host: "0.0.0.0"

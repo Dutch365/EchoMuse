@@ -94,6 +94,7 @@ import em_pairing
 import em_config_types
 import em_dbwriter
 import em_tasks
+import em_timerring
 import em_pacing
 import em_platform
 import em_boards
@@ -1647,6 +1648,12 @@ def _make_leds(r, g, b):
 
 async def leds_off(device: Device):
     if device.led_anim_capable:
+        # HV-114: a running kitchen-timer countdown is the Dot's resting ring;
+        # every clear (turn end, cede, announcement, reconnect) goes back to it.
+        countdown = em_timerring.restore_anim(device.device_id)
+        if countdown is not None:
+            await device.send_led_anim(countdown)
+            return
         await device.send_led_anim({"pattern": "off"})
     else:
         await device.set_leds(_make_leds(0, 0, 0))
@@ -1716,6 +1723,9 @@ async def _leds_turn_end(device: Device):
                 # so this is a hold, not a repaint.
                 await asyncio.sleep(NO_HA_HOLD_S)
             await device.send_led_anim(anim)
+            if em_timerring.active(device.device_id) is not None:
+                em_tasks.spawn(em_timerring.restore_after(device, anim),
+                               name=f"timerring-restore-{device.device_id}")
             return
     await leds_off(device)
 
@@ -5597,13 +5607,9 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         async def _stop_alarm(_d=_device_ref) -> None:
             await stop_timer_alarm(_d)
         async def _countdown_led(total: int, left: int, _d=_device_ref) -> None:
-            if not _d.led_anim_capable:
-                return
-            await _d.send_led_anim(em_timers.countdown_anim(total, left))
+            await em_timerring.paint_ha(_d, total, left)
         async def _clear_countdown_led(_d=_device_ref) -> None:
-            if not _d.led_anim_capable:
-                return
-            await _d.send_led_anim({"pattern": "off"})
+            await em_timerring.clear_ha(_d)
         async def _start_conversation(_d=_device_ref) -> None:
             # HA has finished asking; the answer is whatever is said next.
             # Same shape as the button turn — a deliberate act with no wake

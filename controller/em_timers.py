@@ -88,9 +88,10 @@ TIMER_ANIM = {
 
 
 
-# Soft warm-white countdown while a timer is RUNNING — distinct from the
-# finished amber TIMER_ANIM pulse, mute-red, link-orange, and volume-cyan.
-COUNTDOWN_COLOR = [255, 214, 170]
+# Blue countdown while a timer is RUNNING (HV-114, was warm white
+# [255, 214, 170]) — distinct from the finished amber TIMER_ANIM pulse,
+# mute-red, link-orange, and volume-cyan.
+COUNTDOWN_COLOR = [0, 80, 255]
 COUNTDOWN_BLINK_FRACTION = 0.10
 COUNTDOWN_BLINK_FLOOR_SEC = 15
 
