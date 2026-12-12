@@ -48,6 +48,8 @@ def _clean(monkeypatch):
     monkeypatch.delenv("TIMER_TIP_BLINK", raising=False)
     # The secret / HA-network gate is tests/test_internal_oww_install.py.
     monkeypatch.setattr(em_routes_internal, "_refuse_before_body", lambda _r: None)
+    # These fakes have no alarm; the ring is tests/test_hv142_timer_alarm.py.
+    monkeypatch.setattr(em_timerring, "_alarm_starter", None)
     em_timerring.reset()
     yield
     em_timerring.reset()

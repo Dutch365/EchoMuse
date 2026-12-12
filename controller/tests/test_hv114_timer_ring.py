@@ -24,12 +24,20 @@ class FakeDot:
         self.sent.append(anim)
 
 
+_starter = None
+
+
 def setup_function(_):
+    # These fakes have no alarm; HV-142's ring is tests/test_hv142_timer_alarm.py.
+    global _starter
+    _starter = em_timerring._alarm_starter
+    em_timerring.set_alarm_starter(None)
     em_timerring.reset()
 
 
 def teardown_function(_):
     em_timerring.reset()
+    em_timerring.set_alarm_starter(_starter)
 
 
 def test_countdown_is_blue():

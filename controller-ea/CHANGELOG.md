@@ -197,6 +197,10 @@ House build (Dutch365/home-voice-hub#326). Controller only; no firmware update.
 
 - **The kitchen-timer ring blinks its shrinking end for the whole countdown.** The next blue LED to go out blinks from the start of the timer to the last LED, so you can see at a glance that it is counting down and which end is shrinking. It used to blink only in the last 10% (at least 15 seconds). The Dot draws the blink itself, so nothing extra is sent over Wi-Fi. This applies to Leo hub timers, Home Assistant timers, and the ring that comes back after a turn. The colour, the fast blue flash at the end, Home Assistant's amber alarm and cancel are unchanged.
 
+### Fixed
+
+- **Leo timers ring the real alarm chime when they finish.** A Leo hub kitchen timer only flashed blue at the end and then went quiet, so a 5-minute timer could finish unheard. It now flashes blue and then rings the same looping chime as a Home Assistant timer. Stop it by voice (wake word, then say anything), with a tap on the Dot button, or let it stop itself after 15 minutes. A timer that finishes during a conversation rings once the conversation ends. A cancelled timer never rings.
+
 ### Added
 
 - Add-on option `timer_tip_blink` (default `always`). `end` blinks only near the finish, as before, and honours the hub's own blink setting.
