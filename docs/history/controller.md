@@ -1258,6 +1258,7 @@ handles it as far as the ring goes, but voice/music/announcement/alarm has no
 single written ladder. `docs/audio-states.md` §2 is the nearest thing.
 
 - 2026-12-11 (HV-114): hv-086's countdown ring (`/api/internal/led_countdown`) kept no state, so a `no_speech` follow-up after an announce-then-listen cleared it at `_leds_turn_end`. `em_timerring` now holds the deadline; `leds_off` paints the countdown while it runs and `_leds_turn_end` restores it after a cue's TTL. Hub countdowns flash blue at the deadline (deferred past a turn); HA timers keep their amber alarm. "Set a 45 minute timer" twice in one utterance showing 90 minutes is the hub's parser summing the phrase; the controller paints what it is sent.
+- 2026-12-11 (HV-142): the Dot already blinks the countdown tip (LED lit-1, ~2 Hz) while remainingSec <= countdownBlinkThreshold(total, blinkFraction, blinkFloorSec), capped at total, so blinkFraction 1.0 blinks it for the whole countdown, down to the last LED, with no firmware change and no extra sends. `em_timers.countdown_anim` forces 1.0 under add-on option `timer_tip_blink: always` (the default), overriding the hub's `blink_fraction` 0.10; `end` is the hv-086 behaviour. Every path (hub start/update, `em_timerring` restores, `paint_ha`) goes through that one function.
 
 ## Key Python modules
 
