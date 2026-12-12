@@ -95,6 +95,26 @@ COUNTDOWN_COLOR = [0, 80, 255]
 COUNTDOWN_BLINK_FRACTION = 0.10
 COUNTDOWN_BLINK_FLOOR_SEC = 15
 
+# HV-142: which part of the countdown the shrinking tip LED blinks in. The Dot
+# blinks the tip (LED lit-1, ~2 Hz) while remainingSec <= max(floor,
+# ceil(total * blinkFraction)) capped at total (animator.go
+# countdownBlinkThreshold), so blinkFraction 1.0 makes the threshold equal
+# total and the tip blinks for the whole countdown, down to the last LED —
+# rendered on the Dot, no extra sends. "always" (add-on option timer_tip_blink,
+# env TIMER_TIP_BLINK; the default) sends 1.0 on every countdown spec,
+# overriding the hub's blink_fraction. "end" is hv-086/HV-114: the last 10%
+# (or the hub's fraction), floored at 15s. Read per call, so every path —
+# hub start/update, em_timerring restores, paint_ha — goes through here.
+TIP_BLINK_ALWAYS = "always"
+TIP_BLINK_END = "end"
+TIP_BLINK_MODES = (TIP_BLINK_ALWAYS, TIP_BLINK_END)
+TIP_BLINK_ALWAYS_FRACTION = 1.0
+
+
+def tip_blink_mode() -> str:
+    raw = (os.environ.get("TIMER_TIP_BLINK") or TIP_BLINK_ALWAYS).strip().lower()
+    return raw if raw in TIP_BLINK_MODES else TIP_BLINK_ALWAYS
+
 
 def countdown_anim(
     total_seconds: int,
@@ -109,8 +129,11 @@ def countdown_anim(
 
     The device renders locally from totalSec + remainingSec (hv-086). ttlSec
     is a dead-man a little past the remaining time so a lost UPDATED/FINISHED
-    cannot leave the ring lit forever.
+    cannot leave the ring lit forever. Under timer_tip_blink "always" the
+    blink fraction is 1.0 whatever the caller passed (tip_blink_mode).
     """
+    if tip_blink_mode() == TIP_BLINK_ALWAYS:
+        blink_fraction = TIP_BLINK_ALWAYS_FRACTION
     total = max(0, int(total_seconds or 0))
     left = max(0, int(seconds_left or 0))
     if total <= 0:

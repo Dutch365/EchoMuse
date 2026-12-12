@@ -2641,7 +2641,8 @@ class DeviceESPhomeServer:
         whether an alarm was actually ringing.
         """
         was_ringing = self._timers.clear()
-        if was_ringing and self._stop_alarm is not None:
+        # HV-142: a Leo hub ring is not in HA's registry; stop is a no-op if silent.
+        if self._stop_alarm is not None:
             await self._stop_alarm()
         return was_ringing
 

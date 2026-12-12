@@ -259,6 +259,10 @@ options:
   # house law, round(v * 127); stock is upstream 2.27's button band
   # (1% = -35 dB, 100% = unity), which is louder at the same percentage.
   ha_volume_law: legacy
+  # HV-142: the kitchen-timer countdown's shrinking tip LED blinks for the
+  # whole countdown (always) or only near the end (end: last 10% or the
+  # hub's fraction, at least 15s — the 2.27.3-hv114 behaviour).
+  timer_tip_blink: always
 schema:
   server_host: "str"
   server_port: "int(1,65535)"
@@ -324,3 +328,4 @@ schema:
   personal_ring_early: "bool"
   internal_install_secret: "password?"
   ha_volume_law: "list(legacy|stock)"
+  timer_tip_blink: "list(always|end)"

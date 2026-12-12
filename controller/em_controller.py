@@ -2277,6 +2277,8 @@ async def start_timer_alarm(device: Device) -> None:
             log.error(f"[{device.device_id}] Timer alarm failed: {exc!r}", exc_info=exc)
 
     task.add_done_callback(_ring_done)
+# HV-142: a Leo hub countdown rings at its deadline (em_timerring cannot import us).
+em_timerring.set_alarm_starter(start_timer_alarm)
 
 
 async def stop_timer_alarm(device: Device) -> bool:

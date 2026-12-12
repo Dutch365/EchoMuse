@@ -189,6 +189,23 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## 2.27.4-hv142
+
+House build (Dutch365/home-voice-hub#326). Controller only; no firmware update.
+
+### Changed
+
+- **The kitchen-timer ring blinks its shrinking end for the whole countdown.** The next blue LED to go out blinks from the start of the timer to the last LED, so you can see at a glance that it is counting down and which end is shrinking. It used to blink only in the last 10% (at least 15 seconds). The Dot draws the blink itself, so nothing extra is sent over Wi-Fi. This applies to Leo hub timers, Home Assistant timers, and the ring that comes back after a turn. The colour, the fast blue flash at the end, Home Assistant's amber alarm and cancel are unchanged.
+
+### Fixed
+
+- **Leo timers ring the real alarm chime when they finish.** A Leo hub kitchen timer only flashed blue at the end and then went quiet, so a 5-minute timer could finish unheard. It now flashes blue and then rings the same looping chime as a Home Assistant timer. Stop it by voice (wake word, then say anything), with a tap on the Dot button, or let it stop itself after 15 minutes. A timer that finishes during a conversation rings once the conversation ends. A cancelled timer never rings. Leo sends its own cancel when the timer ends; a cancel in the last 5 seconds counts as the finish and rings, and a cancel after the alarm starts leaves it ringing.
+
+### Added
+
+- Add-on option `timer_tip_blink` (default `always`). `end` blinks only near the finish, as before, and honours the hub's own blink setting.
+- Rollback: `timer_tip_blink: end`, or reinstall 2.27.3-hv114.
+
 ## 2.27.3-hv114
 
 House build (Dutch365/home-voice-hub#325). Controller only; no firmware update.

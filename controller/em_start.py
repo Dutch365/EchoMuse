@@ -101,6 +101,7 @@ OPTION_ENV_VARS = {
     "personal_ring_early": "PERSONAL_RING_EARLY",
     "internal_install_secret": "INTERNAL_INSTALL_SECRET",
     "ha_volume_law": "HA_VOLUME_LAW",
+    "timer_tip_blink": "TIMER_TIP_BLINK",
 }
 
 def apply_options(options: dict) -> None:

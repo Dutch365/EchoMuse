@@ -203,7 +203,10 @@ def test_alert_sound_ships_with_its_licence():
     assert "CC BY" in text or "Creative Commons Attribution" in text
 
 
-def test_countdown_anim_shape_and_ttl():
+def test_countdown_anim_shape_and_ttl(monkeypatch):
+    # HV-142: timer_tip_blink "end" is the hv-086 shape; "always" (the
+    # default) is tests/test_hv142_tip_blink.py.
+    monkeypatch.setenv("TIMER_TIP_BLINK", "end")
     anim = t.countdown_anim(600, 600)
     assert anim["pattern"] == "countdown"
     assert anim["totalSec"] == 600
