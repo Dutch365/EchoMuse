@@ -125,6 +125,36 @@ def arm_finish(device) -> None:
         _finish(device, cd), name=f"timerring-finish-{device_id}")
 
 
+# The hub's "finished" (HA timer.finished) sends a cancel that can beat our
+# own deadline by a moment; a cancel this close to the end is the finish.
+FINISH_GRACE_S = 5.0
+
+
+def finish_now(device, now: float | None = None) -> bool:
+    """A hub cancel within FINISH_GRACE_S of a ringing countdown's deadline
+    finishes it now (flash + alarm) instead of clearing. True if it did."""
+    device_id = device.device_id
+    cd = _countdowns.get(device_id)
+    if cd is None or not cd.flash:
+        return False
+    now = _now() if now is None else now
+    if cd.deadline - now > FINISH_GRACE_S:
+        return False
+    cd = cd._replace(deadline=now)
+    _countdowns[device_id] = cd
+    old = _finish_tasks.pop(device_id, None)
+    if old is not None and not old.done():
+        old.cancel()
+    _finish_tasks[device_id] = em_tasks.spawn(
+        _finish(device, cd), name=f"timerring-finish-{device_id}")
+    return True
+
+
+def alarm_ringing(device) -> bool:
+    task = getattr(device, "timer_alarm_task", None)
+    return bool(task is not None and not task.done())
+
+
 def _turn_running(device) -> bool:
     lock = getattr(device, "voice_lock", None)
     return bool(lock is not None and lock.locked())

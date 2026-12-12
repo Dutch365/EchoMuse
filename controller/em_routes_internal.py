@@ -299,9 +299,15 @@ async def _post_internal_led_countdown(request: web.Request) -> web.Response:
     import em_timerring
 
     if action == "cancel":
+        # HV-142: the hub's finish cancel near the deadline rings the alarm;
+        # a ringing alarm keeps its amber ring (voice/button/cap stop it).
+        if em_timerring.finish_now(device):
+            log.info("timer ring cancel at deadline dev=%s -> finish", device_id[-8:])
+            return em_http.ok({"ok": True, "action": "cancel", "device_id": device_id, "finished": True})
         was = em_timerring.cancel(device_id)
         log.info("timer ring cancel dev=%s running=%s", device_id[-8:], was)
-        await device.send_led_anim({"pattern": "off"})
+        if not em_timerring.alarm_ringing(device):
+            await device.send_led_anim({"pattern": "off"})
         return em_http.ok({"ok": True, "action": "cancel", "device_id": device_id})
 
     total = int(body.get("total_sec") or body.get("total_seconds") or 0)

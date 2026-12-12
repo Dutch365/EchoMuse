@@ -199,7 +199,7 @@ House build (Dutch365/home-voice-hub#326). Controller only; no firmware update.
 
 ### Fixed
 
-- **Leo timers ring the real alarm chime when they finish.** A Leo hub kitchen timer only flashed blue at the end and then went quiet, so a 5-minute timer could finish unheard. It now flashes blue and then rings the same looping chime as a Home Assistant timer. Stop it by voice (wake word, then say anything), with a tap on the Dot button, or let it stop itself after 15 minutes. A timer that finishes during a conversation rings once the conversation ends. A cancelled timer never rings.
+- **Leo timers ring the real alarm chime when they finish.** A Leo hub kitchen timer only flashed blue at the end and then went quiet, so a 5-minute timer could finish unheard. It now flashes blue and then rings the same looping chime as a Home Assistant timer. Stop it by voice (wake word, then say anything), with a tap on the Dot button, or let it stop itself after 15 minutes. A timer that finishes during a conversation rings once the conversation ends. A cancelled timer never rings. Leo sends its own cancel when the timer ends; a cancel in the last 5 seconds counts as the finish and rings, and a cancel after the alarm starts leaves it ringing.
 
 ### Added
 

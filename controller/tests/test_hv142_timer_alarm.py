@@ -171,3 +171,49 @@ def test_stop_timer_alarm_is_harmless_when_nothing_rings(em_controller):
     class Dot:
         timer_alarm_task = None
     assert asyncio.run(em_controller.stop_timer_alarm(Dot())) is False
+
+
+# The hub's "finished" path sends a cancel when HA's timer ends, which can
+# land a moment before the controller's own deadline.
+def test_hub_cancel_at_the_deadline_rings_instead_of_clearing(rang):
+    async def main():
+        dot = FakeDot()
+        _hub_timer(dot, seconds=3)
+        assert em_timerring.finish_now(dot) is True
+        await asyncio.sleep(0.2)
+        return dot
+    dot = asyncio.run(main())
+    assert len(rang) == 1 and rang[0][0] is dot
+    assert em_timerring.active(dot.device_id) is None
+
+
+def test_hub_cancel_well_before_the_deadline_is_a_real_cancel(rang):
+    async def main():
+        dot = FakeDot()
+        _hub_timer(dot, seconds=60)
+        did = em_timerring.finish_now(dot)
+        em_timerring.cancel(dot.device_id)
+        await asyncio.sleep(0.2)
+        return did
+    assert asyncio.run(main()) is False
+    assert rang == []
+
+
+def test_ha_countdown_cancel_near_the_end_never_rings_here(rang):
+    async def main():
+        dot = FakeDot()
+        em_timerring.start(dot.device_id, 3, 3, flash=False)
+        return em_timerring.finish_now(dot)
+    assert asyncio.run(main()) is False
+    assert rang == []
+
+
+def test_alarm_ringing_reads_the_device_task():
+    async def main():
+        dot = FakeDot()
+        assert em_timerring.alarm_ringing(dot) is False
+        dot.timer_alarm_task = asyncio.ensure_future(asyncio.sleep(1))
+        ringing = em_timerring.alarm_ringing(dot)
+        dot.timer_alarm_task.cancel()
+        return ringing
+    assert asyncio.run(main()) is True
