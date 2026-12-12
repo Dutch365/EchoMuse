@@ -120,6 +120,7 @@ only decision. The default install logs a shadow score and returns None.
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import logging
 import os
@@ -158,6 +159,12 @@ DEFAULT_PLAYBACK_TAIL_S = 0.5
 DEFAULT_EARLY_MIN_SNR_DB = 8.0
 DEFAULT_TAKEOVER_MAX_S = 0.25
 DEFAULT_TAKEOVER_MARGIN_DB = 6.0
+# HV-114: a claim within this many dB of level AND SNR is "the same loudness";
+# a clearly higher wake score then takes the turn. Contest 32/33 (2026-12-11
+# 14:49:14): the Kitchen Dot was 7.8 dB louder but 1.9 dB lower SNR (noisier
+# room) and an SNR-only comparison handed the turn to the far Dot.
+DEFAULT_TAKEOVER_TIE_DB = 1.0
+DEFAULT_TAKEOVER_SCORE_LEAD = 0.05
 # Home Assistant drops a second pipeline for the same phrase inside 2 s
 # (WAKE_WORD_COOLDOWN). 2.05 clears that edge.
 DEFAULT_HA_WAKE_COOLDOWN_S = 2.05
@@ -472,6 +479,7 @@ def pick_nearest(claims: list, offsets: dict | None = None,
                   echo_handoff_margin_db: float = DEFAULT_ECHO_HANDOFF_MARGIN_DB,
                   verify_accept=None,
                   echo_override_db: float = DEFAULT_ECHO_OVERRIDE_DB,
+                  level_lead_db: float | None = None,
                   ) -> tuple:
     """(winner or None, why) for nearest-Dot arbitration.
 
@@ -523,6 +531,9 @@ def pick_nearest(claims: list, offsets: dict | None = None,
     best_adj = max(_metric(c, use_snr, offsets) for c in eligible)
     tied = [c for c in eligible if abs(_metric(c, use_snr, offsets) - best_adj) <= TIE_DB]
     if len(tied) == 1:
+        lead = _level_lead(tied[0], eligible, use_snr, level_lead_db, min_snr_db)
+        if lead is not None:
+            return lead, "level_lead"
         return tied[0], "loudest"
     scores = [c.score for c in tied]
     if all(s is not None for s in scores) and len(set(scores)) > 1:
@@ -534,6 +545,58 @@ def pick_nearest(claims: list, offsets: dict | None = None,
         return winner, "tie:heard"
     winner = min(tied, key=lambda c: c.device_id)
     return winner, "tie:serial"
+
+
+def _levels_comparable(a: Claim, b: Claim) -> bool:
+    if a.level is None or b.level is None:
+        return False
+    return a.gains is None or b.gains is None or a.gains == b.gains
+
+
+def _level_lead(best: Claim, eligible: list, use_snr: bool,
+                lead_db: float | None, min_snr_db: float):
+    """HV-114: a claim far louder than the SNR winner is the nearer Dot.
+
+    SNR picks among rooms with similar noise; a Dot whose speech level leads
+    the SNR winner by `lead_db` or more (same gains) is closer even when its
+    room is noisier. Only when SNR decided; None keeps `best`.
+    """
+    if not use_snr or lead_db is None or lead_db <= 0:
+        return None
+    rivals = [c for c in eligible
+              if c is not best and _levels_comparable(c, best)
+              and c.level - best.level >= lead_db
+              and (_snr(c) is not None and _snr(c) >= min_snr_db)]
+    if not rivals:
+        return None
+    return max(rivals, key=lambda c: (c.level, c.score or 0.0, -c.heard))
+
+
+def takeover_basis(fresh: Claim, granted: Claim, offsets: dict, margin: float,
+                   tie_db: float = DEFAULT_TAKEOVER_TIE_DB,
+                   score_lead: float = DEFAULT_TAKEOVER_SCORE_LEAD,
+                   min_snr_db: float = DEFAULT_MIN_SNR_DB) -> str | None:
+    """Why a late claim for the same utterance beats the granted one, or None.
+
+    `snr`: adjusted SNR leads by `margin`. `level`: speech level leads by
+    `margin` at the same gains (and the late claim is above `min_snr_db`).
+    `score`: level and SNR both within `tie_db`, wake score higher by
+    `score_lead`. Anything else keeps the grant (no flip-flopping on noise).
+    """
+    late = _adj_snr(fresh, offsets)
+    prior = _adj_snr(granted, offsets)
+    if late is not None and prior is not None and late - prior >= margin:
+        return "snr"
+    if _levels_comparable(fresh, granted):
+        lead = fresh.level - granted.level
+        if lead >= margin and (late is None or late >= min_snr_db):
+            return "level"
+        if (abs(lead) <= tie_db and late is not None and prior is not None
+                and late >= prior - tie_db
+                and fresh.score is not None and granted.score is not None
+                and fresh.score - granted.score >= score_lead):
+            return "score"
+    return None
 
 
 def _neg_serial(claim: Claim):
@@ -744,8 +807,32 @@ def append_decision(record: dict, path: str | None) -> None:
             return
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
-    except OSError:
-        log.warning("wake-arbitration log was not written")
+    except OSError as exc:
+        warn_unwritten(log, "wake-arbitration", path, exc)
+
+
+# HV-114: one warning per log file per this many seconds, not one per wake.
+UNWRITTEN_WARN_EVERY_S = 600.0
+_unwritten_warned: dict = {}
+
+
+def warn_unwritten(logger, what: str, path: str, exc: BaseException,
+                   now: float | None = None) -> bool:
+    """Warn that a JSONL log was not written: the exception class and errno
+    (EROFS: /share mapped read-only; EACCES: the container user), never its
+    text. Rate-limited per path; True when a warning was emitted."""
+    now = time.monotonic() if now is None else now
+    last = _unwritten_warned.get(path)
+    if last is not None and now - last < UNWRITTEN_WARN_EVERY_S:
+        return False
+    _unwritten_warned[path] = now
+    code = getattr(exc, "errno", None)
+    name = errno.errorcode.get(code, "") if isinstance(code, int) else ""
+    logger.warning(
+        "%s log was not written: %s errno=%s%s (next warning in %.0fs at most)",
+        what, type(exc).__name__, code, f" ({name})" if name else "",
+        UNWRITTEN_WARN_EVERY_S)
+    return True
 
 
 class WakeArbiter:
@@ -906,7 +993,8 @@ class WakeArbiter:
             near_won, near_why = pick_nearest(
                 entries, offsets, echo_margin_db, echo_solo_min_score,
                 min_snr_db, echo_handoff_margin_db, verify_accept,
-                echo_override_db)
+                echo_override_db,
+                level_lead_db=takeover_margin_db if takeover else None)
             if mode == "nearest":
                 won, self.last_why = near_won, near_why
             else:
@@ -1003,7 +1091,9 @@ class WakeArbiter:
                     offsets, echo_margin_db: float, log_path: str | None,
                     cap_s: float | None, margin: float) -> str:
         """A claim after the grant. A much clearer one can still take the turn."""
-        if self._accept_takeover(fresh, cap_s, window_s, margin, offsets, echo_margin_db):
+        basis = self._accept_takeover(
+            fresh, cap_s, window_s, margin, offsets, echo_margin_db)
+        if basis:
             self._seq += 1
             both = [c for c in (self._granted_claim, fresh) if c is not None]
             record = decision_record(
@@ -1012,6 +1102,9 @@ class WakeArbiter:
                 0.0, 0.0, cap_s, fresh.arrived or fresh.heard,
                 offsets, echo_margin_db, early_exit=False, close_reason="takeover")
             record["replaced"] = self._winner
+            record["takeover_from"] = self._winner
+            record["takeover_basis"] = basis
+            record["ceded"] = self._winner
             self.last_record = record
             self.last_why = "takeover"
             append_decision(record, log_path or self._takeover_log)
@@ -1027,24 +1120,21 @@ class WakeArbiter:
         return self._winner
 
     def _accept_takeover(self, fresh: Claim, cap_s, window_s, margin,
-                         offsets, echo_margin_db) -> bool:
+                         offsets, echo_margin_db) -> str | None:
+        """The takeover basis (`snr`, `level`, `score`), or None to keep the grant."""
         if not self._takeover_on or self._pipeline_started:
-            return False
+            return None
         if self._takeover_event is None:
-            return False
+            return None
         span = cap_s if cap_s is not None else window_s
         if abs(fresh.heard - self._first_heard) > span:
-            return False
-        if _suspect(fresh, echo_margin_db):
-            return False
+            return None
+        if _suspect(fresh, echo_margin_db) or fresh.leo_self:
+            return None
         granted = self._granted_claim
         if granted is None:
-            return False
-        late = _adj_snr(fresh, offsets or {})
-        prior = _adj_snr(granted, offsets or {})
-        if late is None or prior is None:
-            return False
-        return late - prior >= margin
+            return None
+        return takeover_basis(fresh, granted, offsets or {}, margin)
 
     async def _wait_nearest(self, heard, now, hold_s, min_wait_s, cap_s,
                             early_s, entries, loop, early_snr_gate,

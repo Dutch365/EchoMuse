@@ -3,7 +3,7 @@ name: "EchoMuse"
 # derives from the controller-v* tag (controller-v2.18.0 -> 2.18.0). Bump
 # both together: Supervisor pulls `image:version`, so a version with no
 # matching tag on GHCR fails to install.
-version: "2.27.2-hv080"
+version: "2.27.3-hv114"
 # Pull the published multi-arch image rather than building on the user's
 # machine. Without this Supervisor builds from this directory's Dockerfile,
 # which downloads a few hundred MB on whatever the user runs Home Assistant
@@ -67,8 +67,11 @@ environment:
 # which is all this needs — we copy the file, never write it.
 map:
   - type: ssl
-  # Stage install writes wake-arbitration.jsonl under /share/leo/logs.
+  # Stage install writes wake-arbitration.jsonl and personal-wake.jsonl under
+  # /share/leo/logs. Supervisor maps share read-only unless told otherwise
+  # (HV-114: every write failed with EROFS from the hv-084 catch-up on).
   - type: share
+    read_only: false
 
 options:
   server_host: "0.0.0.0"

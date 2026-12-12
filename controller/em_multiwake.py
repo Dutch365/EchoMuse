@@ -535,5 +535,5 @@ def append_row(record: dict, path: str | None) -> None:
             return
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
-    except OSError:
-        log.warning("personal-wake log was not written")
+    except OSError as exc:
+        em_arbiter.warn_unwritten(log, "personal-wake", path, exc)

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.27.3-hv114
+
+House build (Dutch365/home-voice-hub#325). Controller only; no firmware update.
+
+### Fixed
+
+- **The nearer Dot answers when two hear the same wake.** A far Dot whose claim arrived first could keep the turn even when a nearer Dot heard the same words much louder, because a late claim had to beat it on signal-to-noise alone and a noisy kitchen never could. A late claim for the same words now takes the turn if it is 6 dB louder (same gains), 6 dB clearer, or equally loud with a clearly higher wake score, up until the first Dot's turn starts. The first Dot stays dark. The same rule applies when both claims land in one contest. One Dot alone waits no longer than before.
+- **`wake-arbitration.jsonl` and `personal-wake.jsonl` are written again.** The add-on mapped `/share` read-only, so every write since the hv-084 catch-up failed. The share is now mapped writable. A failed write logs the error class and errno once per 10 minutes instead of a bare warning on every wake. Takeovers log `takeover_from`, `takeover_basis` and `close_reason: takeover`.
+- **A kitchen-timer countdown ring stays on through a voice turn.** A follow-up listen that heard nothing cleared the ring for good; the countdown now comes back after any turn, cue or announcement. The countdown is blue, flashes fast blue when it finishes (straight after a turn if one is running) and then clears. Cancel clears it. Durations are shown as Leo hub sends them.
+
 ## 2.27.2-hv080
 
 House build (Dutch365/home-voice-hub#253): every personal wake phrase now works like Hey Leo. Controller only; no firmware update. Pair with leo_wakeverify 0.3.13 for the full fix; an older checker ignores the new fields.

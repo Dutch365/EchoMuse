@@ -296,7 +296,11 @@ async def _post_internal_led_countdown(request: web.Request) -> web.Response:
     if not device.led_anim_capable:
         return em_http.error("not_supported", "device has no led_anim", 409)
 
+    import em_timerring
+
     if action == "cancel":
+        was = em_timerring.cancel(device_id)
+        log.info("timer ring cancel dev=%s running=%s", device_id[-8:], was)
         await device.send_led_anim({"pattern": "off"})
         return em_http.ok({"ok": True, "action": "cancel", "device_id": device_id})
 
@@ -312,6 +316,10 @@ async def _post_internal_led_countdown(request: web.Request) -> web.Response:
     if body.get("blink_floor_sec") is not None:
         kw["blink_floor_sec"] = int(body["blink_floor_sec"])
     anim = em_timers.countdown_anim(total, left, **kw)
+    # HV-114: remembered so a turn end restores it; flashes blue at the end.
+    # Painted exactly as received — never scaled or summed here.
+    em_timerring.start(device_id, total, left)
+    em_timerring.arm_finish(device)
     await device.send_led_anim(anim)
     return em_http.ok({
         "ok": True,
