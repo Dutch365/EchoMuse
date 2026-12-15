@@ -1,7 +1,8 @@
 """
 Internal wake-word install for another Home Assistant add-on.
 
-POST /api/internal/oww_install and POST /api/internal/led_countdown
+POST /api/internal/oww_install, POST /api/internal/oww_extra_install,
+GET /api/internal/oww_models_state and POST /api/internal/led_countdown
 accept internal_install_secret. It is not an admin session and it is not
 ingress. The gates in `_refuse_before_body` run before the body is read.
 """
@@ -12,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import tempfile
 
 from aiohttp import web
@@ -20,6 +22,8 @@ import em_db as db
 import em_device_config
 import em_http
 import em_internal_install as gate
+import em_multiwake
+import em_oww_assets
 import em_oww_check
 import em_oww_models
 import em_oww_sync
@@ -29,10 +33,13 @@ log = logging.getLogger("echomuse.api")
 
 _MAX_DEVICES = 32
 _DEVICES_FIELD_MAX = 65536
+_TEXT_FIELD_MAX = 256
 
 
 def register(app: web.Application) -> None:
     app.router.add_post("/api/internal/oww_install", _post_internal_oww_install)
+    app.router.add_post("/api/internal/oww_extra_install", _post_internal_oww_extra_install)
+    app.router.add_get("/api/internal/oww_models_state", _get_internal_oww_models_state)
     app.router.add_post("/api/internal/led_countdown", _post_internal_led_countdown)
 
 
@@ -70,12 +77,17 @@ async def _read_capped(field, limit: int) -> bytes | None:
         chunks.append(block)
 
 
-async def _multipart(request: web.Request):
-    """(error response or None, filename, model bytes, devices JSON text)."""
+async def _form(request: web.Request, text_fields: tuple[str, ...] = ()):
+    """
+    (error response or None, filename, model bytes, devices JSON text,
+    {name: text} for each of `text_fields` present). The one multipart
+    reader: every part is size-capped before it is kept.
+    """
     reader = await request.multipart()
     filename = None
     data = None
     devices_raw = None
+    texts: dict[str, str] = {}
     while True:
         field = await reader.next()
         if field is None:
@@ -84,15 +96,29 @@ async def _multipart(request: web.Request):
             filename = field.filename or ""
             data = await _read_capped(field, em_oww_models.MAX_MODEL_BYTES)
             if data is None:
-                return em_http.error("too_large", "Model exceeds 20 MB limit", 413), None, None, None
+                return (em_http.error("too_large", "Model exceeds 20 MB limit", 413),
+                        None, None, None, {})
         elif field.name == "devices" and devices_raw is None:
             raw = await _read_capped(field, _DEVICES_FIELD_MAX)
             if raw is None:
-                return em_http.error("too_large", "Device list is too large", 413), None, None, None
+                return (em_http.error("too_large", "Device list is too large", 413),
+                        None, None, None, {})
             devices_raw = raw.decode("utf-8", errors="replace")
+        elif field.name in text_fields and field.name not in texts:
+            raw = await _read_capped(field, _TEXT_FIELD_MAX)
+            if raw is None:
+                return (em_http.error("too_large", f"{field.name} is too large", 413),
+                        None, None, None, {})
+            texts[field.name] = raw.decode("utf-8", errors="replace").strip()
         else:
             await field.release()
-    return None, filename, data, devices_raw
+    return None, filename, data, devices_raw, texts
+
+
+async def _multipart(request: web.Request):
+    """(error response or None, filename, model bytes, devices JSON text)."""
+    err, filename, data, devices_raw, _texts = await _form(request)
+    return err, filename, data, devices_raw
 
 
 def _device_ids(raw: str | None) -> list[str] | None:
@@ -260,6 +286,343 @@ async def _post_internal_oww_install(request: web.Request) -> web.Response:
     log.info("internal oww install stored %s for %d devices", fname, len(ids))
     devices = [await _install_one(device_id, path) for device_id in ids]
     return em_http.ok({"model": {"file": fname, "path": path}, "devices": devices})
+
+
+# ── HV-176: personal wake models (owwExtraModels) ───────────────────────────
+#
+# oww_install switches a Dot's PRIMARY owwModel. A personal phrase is one of
+# the Dot's owwExtraModels, routed by stem by both the controller and the
+# Dell, so its file is replaced in place under the same name and the Dots are
+# re-synced. No config key is ever written here: the sync installs what
+# wanted_models already names, and the config push makes the firmware
+# rebuild its scorer (it reloads an extra whose size/mtime changed).
+
+_PREV_SUFFIX = ".prev"
+_STATE_TIMEOUT_S = 20.0
+_TRUE = ("1", "true", "yes", "on")
+
+
+def _primary_stems() -> set[str]:
+    """Every device's primary wake word stem."""
+    out = set()
+    for row in db.get_all_devices():
+        cfg = db.get_effective_device_config(row["device_id"]) or {}
+        stem = em_oww_models.prediction_key((cfg.get("owwModel") or "").strip())
+        if stem:
+            out.add(stem)
+    return out
+
+
+def _personal_stem(stem: str) -> bool:
+    """An enabled catalogue phrase, and no device's primary."""
+    entry = em_multiwake.entry_for(stem)
+    if entry is None or not entry.enabled:
+        return False
+    return stem not in _primary_stems()
+
+
+def _extra_stems(cfg: dict | None) -> list[str]:
+    return em_multiwake.stems(em_multiwake.extras_of(cfg))
+
+
+def _label(device_id: str) -> str:
+    row = db.get_device(device_id)
+    if row is None:
+        return ""
+    try:
+        return row["label"] or ""
+    except (IndexError, KeyError):
+        return ""
+
+
+def _extra_targets(stem: str, ids: list[str] | None) -> tuple[list[tuple[str, str, bool]], bool]:
+    """
+    ([(device_id, label, lists_stem)], every named id known). Without `ids`,
+    every device whose effective config lists the stem in owwExtraModels.
+    """
+    if ids is not None:
+        out = []
+        for device_id in ids:
+            if db.get_device(device_id) is None:
+                return [], False
+            cfg = db.get_effective_device_config(device_id) or {}
+            out.append((device_id, _label(device_id), stem in _extra_stems(cfg)))
+        return out, True
+    out = []
+    for row in db.get_all_devices():
+        device_id = row["device_id"]
+        cfg = db.get_effective_device_config(device_id) or {}
+        if stem in _extra_stems(cfg):
+            out.append((device_id, row["label"] or "", True))
+    return out, True
+
+
+def _copy_atomic(src, dest) -> None:
+    """Copy `src` over `dest` through a temp file in dest's directory."""
+    fd, tmp_path = tempfile.mkstemp(dir=dest.parent, suffix=".tmp")
+    os.close(fd)
+    try:
+        shutil.copyfile(src, tmp_path)
+        os.replace(tmp_path, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _store_extra(fname: str, data: bytes) -> str:
+    """Keep the current file as `<file>.prev`, then store the new one."""
+    directory = em_oww_models.models_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    current = directory / fname
+    if current.is_file():
+        _copy_atomic(current, directory / (fname + _PREV_SUFFIX))
+    return _store_model(fname, data)
+
+
+def _restore_extra(fname: str) -> str | None:
+    """Put `<file>.prev` back as `<file>`; None when there is no .prev.
+    The .prev stays, so a repeated rollback lands on the same file."""
+    directory = em_oww_models.models_dir()
+    prev = directory / (fname + _PREV_SUFFIX)
+    if not prev.is_file():
+        return None
+    dest = directory / fname
+    _copy_atomic(prev, dest)
+    return str(dest.resolve())
+
+
+def _file_facts(path: str) -> tuple[str, int]:
+    return em_oww_assets.md5_file(path), os.path.getsize(path)
+
+
+async def _installed_md5(live, fname: str) -> str | None:
+    state = await em_oww_sync.device_state(live)
+    got = (state.get("installed") or {}).get(fname)
+    return got[0] if got else None
+
+
+async def _extra_one(device_id: str, label: str, lists_stem: bool,
+                     fname: str, md5: str) -> dict:
+    """Sync one Dot, read the file's md5 back, then push its config."""
+    row = {"id": device_id, "label": label, "ok": False, "md5_ok": False}
+    if not lists_stem:
+        row["stage_failed"] = "not_configured"
+        log.info("internal oww extra %s %s: not in its owwExtraModels", device_id, fname)
+        return row
+    live = em_state.devices.get(device_id)
+    if live is None:
+        row["stage_failed"] = "offline"
+        log.info("internal oww extra %s %s: offline, catches up on connect", device_id, fname)
+        return row
+    try:
+        result = await em_oww_sync.sync(live, device_id)
+    except Exception as exc:
+        result = {"ok": False, "error": type(exc).__name__}
+    if not result.get("ok"):
+        row["stage_failed"] = "assets"
+        log.info("internal oww extra %s %s: assets failed", device_id, fname)
+        return row
+    try:
+        got = await _installed_md5(live, fname)
+    except Exception as exc:
+        log.info("internal oww extra %s %s: read-back error %s",
+                 device_id, fname, type(exc).__name__)
+        row["stage_failed"] = "md5"
+        return row
+    if got != md5:
+        row["stage_failed"] = "md5"
+        log.info("internal oww extra %s %s: md5 mismatch", device_id, fname)
+        return row
+    row["md5_ok"] = True
+    try:
+        await em_oww_sync.push_config(device_id, live)
+    except Exception as exc:
+        row["stage_failed"] = "push"
+        log.info("internal oww extra %s %s: push error %s",
+                 device_id, fname, type(exc).__name__)
+        return row
+    row["ok"] = True
+    log.info("internal oww extra %s %s: ok", device_id, fname)
+    return row
+
+
+async def _post_internal_oww_extra_install(request: web.Request) -> web.Response:
+    """
+    POST /api/internal/oww_extra_install (HV-176)
+
+    Multipart fields: `model` (.onnx named `<stem>.onnx`), optional `devices`
+    (JSON list of ids), or `restore_prev=1` with `stem` (or a `model` part
+    whose filename names it) to put `<stem>.onnx.prev` back. Header
+    X-EM-Install-Secret. The stem must be an enabled personal phrase in the
+    catalogue and no device's primary. Per device the body is
+    {id, label, ok, md5_ok, stage_failed?}; never writes a config key.
+    """
+    refused = _refuse_before_body(request)
+    if refused is not None:
+        return refused
+
+    err, filename, data, devices_raw, texts = await _form(request, ("stem", "restore_prev"))
+    if err is not None:
+        return err
+    restore = texts.get("restore_prev", "").lower() in _TRUE
+    name = filename if filename else texts.get("stem", "")
+    if name and not name.endswith(".onnx"):
+        name += ".onnx"
+    fname = em_oww_models.safe_model_filename(name)
+    if fname is None:
+        return em_http.error(
+            "invalid_filename",
+            "Model must be a .onnx file with a simple name "
+            "(letters, digits, _ - . only)",
+            400,
+        )
+    stem = em_oww_models.prediction_key(fname)
+    if not restore and not data:
+        return em_http.error("empty_upload", "Uploaded model is empty", 400)
+    ids = None
+    if devices_raw is not None:
+        ids = _device_ids(devices_raw)
+        if ids is None:
+            return em_http.error("bad_request", "devices must be a JSON list of device ids", 400)
+
+    loop = asyncio.get_running_loop()
+    if not await loop.run_in_executor(None, _personal_stem, stem):
+        log.info("internal oww extra refused: %s is not a personal phrase", fname)
+        return em_http.error(
+            "not_personal",
+            "The model name must be an enabled personal wake phrase, not a primary wake word",
+            400,
+        )
+    targets, known = await loop.run_in_executor(None, _extra_targets, stem, ids)
+    if not known:
+        return em_http.error("unknown_device", "Unknown device id", 400)
+
+    if restore:
+        path = await loop.run_in_executor(None, _restore_extra, fname)
+        if path is None:
+            return em_http.error("no_prev", "No previous model to restore", 404)
+        log.info("internal oww extra restored %s.prev for %d devices", fname, len(targets))
+    else:
+        why = await loop.run_in_executor(None, em_oww_check.problem, data)
+        if why:
+            log.info("internal oww extra model refused: %s", fname)
+            return em_http.error(
+                "invalid_model",
+                "This file cannot run as a wake word model.",
+                400,
+            )
+        try:
+            path = await loop.run_in_executor(None, _store_extra, fname, data)
+        except Exception as exc:
+            log.info("internal oww extra store error: %s", type(exc).__name__)
+            return em_http.error("upload_failed", "Could not store the model", 500)
+        log.info("internal oww extra stored %s for %d devices", fname, len(targets))
+
+    md5, size = await loop.run_in_executor(None, _file_facts, path)
+    devices = [await _extra_one(device_id, label, lists, fname, md5)
+               for device_id, label, lists in targets]
+    return em_http.ok({
+        "model": {"file": fname, "md5": md5, "size": size},
+        "devices": devices,
+        "pushed": sum(1 for row in devices if row["ok"]),
+        "targets": len(devices),
+        "restored": restore,
+    })
+
+
+def _controller_md5s(primaries: list[str]) -> dict:
+    """{file: md5} for the primary models in use and each personal stem's
+    stored .onnx, as the sync would send them. A file not found is None."""
+    resources = em_oww_assets.openwakeword_resources()
+    directory = em_oww_models.models_dir()
+    out: dict[str, str | None] = {}
+    for model in primaries:
+        fname = f"{em_oww_models.prediction_key(model)}.onnx"
+        if fname in out:
+            continue
+        src = em_oww_assets.classifier_source(model, resources, directory)
+        out[fname] = em_oww_assets.md5_file(src) if src is not None else None
+    for entry in em_multiwake.catalogue():
+        fname = f"{entry.model}.onnx"
+        if fname in out:
+            continue
+        src = directory / fname
+        if src.is_file():
+            out[fname] = em_oww_assets.md5_file(src)
+    return out
+
+
+def _state_rows() -> list[dict]:
+    rows = []
+    for row in db.get_all_devices():
+        device_id = row["device_id"]
+        cfg = db.get_effective_device_config(device_id) or {}
+        rows.append({
+            "id": device_id,
+            "label": row["label"] or "",
+            "owwModel": (cfg.get("owwModel") or "").strip(),
+            "extras": em_multiwake.extras_of(cfg),
+        })
+    return rows
+
+
+async def _device_listing(device_id: str) -> dict | None:
+    """The device's installed {file: (md5, mtime)}, or None when offline,
+    unreadable or slower than _STATE_TIMEOUT_S."""
+    live = em_state.devices.get(device_id)
+    if live is None:
+        return None
+    try:
+        state = await asyncio.wait_for(em_oww_sync.device_state(live), _STATE_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        log.info("internal oww state %s: timed out", device_id)
+        return None
+    except Exception as exc:
+        log.info("internal oww state %s: read error %s", device_id, type(exc).__name__)
+        return None
+    return state.get("installed") or {}
+
+
+async def _get_internal_oww_models_state(request: web.Request) -> web.Response:
+    """
+    GET /api/internal/oww_models_state (HV-176): read only, for the drift
+    check. {"controller": {file: md5}, "devices": [{id, label, connected,
+    primary: {file, md5}, extras: [{stem, md5, threshold}]}]}. A device md5
+    is null when the Dot is offline or did not answer within
+    _STATE_TIMEOUT_S; devices are read concurrently and nothing is synced.
+    """
+    refused = _refuse_before_body(request)
+    if refused is not None:
+        return refused
+
+    loop = asyncio.get_running_loop()
+    rows = await loop.run_in_executor(None, _state_rows)
+    primaries = [r["owwModel"] for r in rows if r["owwModel"]]
+    controller = await loop.run_in_executor(None, _controller_md5s, primaries)
+    listings = await asyncio.gather(*(_device_listing(r["id"]) for r in rows))
+
+    devices = []
+    for r, listing in zip(rows, listings):
+        def md5_of(fname, listing=listing):
+            got = (listing or {}).get(fname)
+            return got[0] if got else None
+
+        primary_file = (f"{em_oww_models.prediction_key(r['owwModel'])}.onnx"
+                        if r["owwModel"] else None)
+        devices.append({
+            "id": r["id"],
+            "label": r["label"],
+            "connected": r["id"] in em_state.devices,
+            "primary": {"file": primary_file,
+                        "md5": md5_of(primary_file) if primary_file else None},
+            "extras": [{"stem": stem, "md5": md5_of(f"{stem}.onnx"),
+                        "threshold": x["threshold"]}
+                       for stem, x in zip(em_multiwake.stems(r["extras"]), r["extras"])],
+        })
+    return em_http.ok({"controller": controller, "devices": devices})
 
 
 async def _post_internal_led_countdown(request: web.Request) -> web.Response:

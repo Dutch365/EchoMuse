@@ -157,14 +157,15 @@ async def _ingress_only_middleware(request: web.Request, handler):
     """
     if (em_ingressauth.INGRESS_ONLY
             and request.remote != em_ingressauth.INGRESS_GATEWAY_IP):
-        # The internal install route is the one caller that is not ingress.
+        # The internal routes are the one caller that is not ingress.
         # It still has to be on the Home Assistant network; the handler
         # rejects every other peer, and rejects this path when it arrives
         # through ingress. Any other path keeps the gateway-only rule.
-        if (request.method == "POST"
-                and request.path in (
-                    "/api/internal/oww_install",
-                    "/api/internal/led_countdown",
+        if ((request.method, request.path) in (
+                    ("POST", "/api/internal/oww_install"),
+                    ("POST", "/api/internal/oww_extra_install"),
+                    ("GET", "/api/internal/oww_models_state"),
+                    ("POST", "/api/internal/led_countdown"),
                 )
                 and em_internal_install.peer_in_ha_net(request.remote)):
             return await handler(request)

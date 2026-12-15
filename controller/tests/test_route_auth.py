@@ -33,8 +33,10 @@ PUBLIC = {
 WS_SELF_AUTH = {"_ws_shell", "_ws_events"}
 
 # One route, one secret, one subnet. Not a session and not an admin bypass.
-# tests/test_internal_oww_install.py is the behaviour.
-INTERNAL_INSTALL = {"_post_internal_oww_install", "_post_internal_led_countdown"}
+# tests/test_internal_oww_install.py and tests/test_hv176_extra_install.py
+# are the behaviour.
+INTERNAL_INSTALL = {"_post_internal_oww_install", "_post_internal_led_countdown",
+                    "_post_internal_oww_extra_install", "_get_internal_oww_models_state"}
 
 DECORATORS = {"require_auth", "require_admin"}
 

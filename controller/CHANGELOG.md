@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (HV-176)
+
+House build (Dutch365/home-voice-hub#365). Controller only; no firmware update.
+
+### Added
+
+- `POST /api/internal/oww_extra_install` replaces a personal wake model (one of a Dot's `owwExtraModels`) on the Dots, the way `oww_install` replaces Hey Leo. Same secret, same Home Assistant network rule. Send the `.onnx` as `model`, named after the phrase's stem in `personal_wake_words` (`hey_grok.onnx`), and optionally `devices` (a JSON list of ids). Without `devices`, every Dot that lists that phrase is updated. A name that is not an enabled personal phrase, or is any Dot's main wake word, is refused (`not_personal`).
+- The previous file is kept as `<stem>.onnx.prev`. `restore_prev=1` with `stem` puts it back and updates the Dots the same way (`no_prev` when there is none).
+- The answer lists `{id, label, ok, md5_ok, stage_failed?}` per Dot, plus `pushed` and `targets`. `md5_ok` is the file read back off the Dot. An offline Dot is reported as `offline` and picks the model up when it reconnects. No setting changes: not the main wake word, not the phrase list, not any threshold.
+- `GET /api/internal/oww_models_state` reports the models' md5 on the controller and on each Dot, for a drift check. It never installs anything; a Dot that does not answer within 20 seconds shows `null`.
+- Rollback: reinstall 2.27.4-hv142.
+
 ## 2.27.4-hv142
 
 House build (Dutch365/home-voice-hub#326). Controller only; no firmware update.
