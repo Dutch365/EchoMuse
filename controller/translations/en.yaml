@@ -219,8 +219,8 @@ configuration:
     name: Avoid Home Assistant duplicate wake
     description: >-
       On. A second Dot starting the same wake phrase within
-      ha_wake_cooldown_s waits out the rest, and the earlier pipeline is
-      cancelled if it has no transcript yet. Off starts immediately.
+      ha_wake_cooldown_s waits out the rest; the earlier Dot's pipeline is
+      left running. Off starts immediately.
   ha_wake_cooldown_s:
     name: Home Assistant wake cooldown (seconds)
     description: >-

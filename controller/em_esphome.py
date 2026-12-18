@@ -3220,7 +3220,7 @@ async def trigger_voice_turn(
         if trigger_label.startswith("wakeword") else ""
     )
 
-    if not await em_arbiter.guard_ha_start(device, wake_word_phrase, cancel_voice_turn):
+    if not await em_arbiter.guard_ha_start(device, wake_word_phrase, em_multiwake.contested_arbiter(wake_word_phrase)):
         return False
     satellite._duplicate_retried = satellite._duplicate_retry = False
     await satellite.run_esphome_voice_turn(

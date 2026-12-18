@@ -189,6 +189,18 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## Unreleased (HV-255)
+
+House build (Dutch365/home-voice-hub#493). Controller only; no firmware update.
+
+### Fixed
+
+- **A second Dot hearing the same wake phrase no longer cuts off the first Dot's turn.** When two Dots started the same phrase within `ha_wake_cooldown_s`, the controller used to cancel the earlier Dot's Home Assistant pipeline if it had no transcript yet, cutting off the person being answered (2026-12-17: Master Bathroom started 0.8 s after Master Bedroom on `hey grok`). The earlier Dot's turn is now always left running. The later Dot waits out the rest of the cooldown, keeps the audio it heard meanwhile, and then starts its own turn. Two people in two rooms saying the same phrase a second apart both get an answer.
+- **A `duplicate_wake_up_detected` retry waits only the rest of the cooldown**, counted from the other Dot's start. It used to wait a full 2.05 s from its own start. It is still tried once, and only if the Dot can hold its audio for the wait; otherwise the turn ends as `ha_cooldown`.
+- A personal wake phrase (`hey grok`) now marks its own wake contest as started, not Hey Leo's, so a late Dot cannot take over the wrong contest.
+- No setting changes. `ha_wake_cooldown` off still starts at once.
+- Rollback: reinstall the previous house build.
+
 ## Unreleased (HV-176)
 
 House build (Dutch365/home-voice-hub#365). Controller only; no firmware update.
