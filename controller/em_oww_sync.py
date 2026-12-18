@@ -24,6 +24,7 @@ import em_esphome
 import em_events
 import em_multiwake
 import em_oww_assets
+import em_oww_models
 import em_ota
 import em_shadow
 import em_shell
@@ -84,6 +85,13 @@ def wanted_models(device_id: str) -> list[str]:
         if x["model"] not in out:
             out.append(x["model"])
     return out
+
+
+def extra_classifier_names(effective: dict) -> set[str]:
+    """The on-device file names of the configured owwExtraModels classifiers
+    (`<stem>.onnx`, as em_oww_assets.desired_assets names them)."""
+    return {f"{em_oww_models.prediction_key(x['model'])}.onnx"
+            for x in em_multiwake.extras_of(effective)}
 
 
 def hold_back_model(live, effective: dict):
@@ -355,9 +363,17 @@ async def reconcile(device_id: str, live) -> bool:
     # (the mechanism install_then_switch relies on), or the streaming
     # embedding model, which a running scorer otherwise only picks up at the
     # next restart (#893).
-    stream_arrived = em_oww_assets.STREAM_NAME in (result.get("pushed") or [])
+    pushed = set(result.get("pushed") or [])
+    stream_arrived = em_oww_assets.STREAM_NAME in pushed
     extras_ready = em_multiwake.would_change(device_id, effective)
-    if action == "deaf" or stream_arrived or extras_ready:
+    # A scorer that failed to start is retried only on a config push, and the
+    # selected classifier being present ("repair", not "deaf") says nothing
+    # about whether the runtime it loads was (upstream #1355, HV-260). The
+    # same holds for a configured personal phrase's classifier re-delivered
+    # in place: would_change is False when the Echo was already sent it.
+    scorer_arrived = bool(pushed & em_oww_assets.SCORER_NAMES)
+    extra_arrived = bool(pushed & extra_classifier_names(effective))
+    if action == "deaf" or stream_arrived or extras_ready or scorer_arrived or extra_arrived:
         await live.send_control({"type": "config", **em_multiwake.prepare_push(
             device_id, live, em_config_types.well_typed(device_id, effective), catch_up=False)})
     if action == "deaf":
@@ -463,7 +479,8 @@ async def _sync_locked(live, device_id: str, progress=None) -> dict:
         res = await em_shell.run(live, (
             f'GOT=$(busybox md5sum {part} | busybox cut -d" " -f1); '
             f'if [ "$GOT" = "{asset.md5}" ]; then mv {part} {dest} && '
-            f'chmod 644 {dest} && echo OK; else rm -f {part}; echo "BAD:$GOT"; fi'
+            f'chmod 644 {dest} && {em_shell.FLUSH} && echo OK; '
+            f'else rm -f {part}; echo "BAD:$GOT"; fi'
         ), timeout=120.0)
         if "OK" not in res:
             await say("error", f"{asset.name} verify failed ({res.strip() or 'no output'})")

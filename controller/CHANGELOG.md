@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (HV-260)
+
+House build (Dutch365/home-voice-hub#494). Controller only; no firmware update. Four upstream EchoMuse fixes, ported by hand.
+
+### Fixed
+
+- **A Dot whose wake word files are lost or damaged now gets them back without anyone pressing Install** (upstream #1355). Every wake word file, start script and debloat script the controller installs is now written through to flash, so a restart just after an install can no longer leave an empty file. When a Dot reports it cannot load its wake word runtime or models, the controller checks and reinstalls them straight away, at most once a minute, and then resends the Dot's settings so it listens again without a restart. The settings are also resent when a personal phrase's model (`hey grok`, `hey princess mermaid`) is reinstalled in place.
+- A Dot that drops its audio connection and reconnects now has the old connection closed at once, instead of it lingering for up to 30 seconds (upstream #751).
+- The Dots' encrypted link now uses the cipher the Dot asks for (ChaCha20), which costs a Dot about a third of the CPU that AES did (upstream #1213).
+- A turn that starts on the quiet all-round microphone, after a mic restart, now locks onto the speaker as soon as there is speech-level sound. It used to wait for the speech gate, which could not open on audio that quiet, and the turn ended as no speech (upstream #1302).
+- Known limit: current firmware does not report a personal phrase's model that fails to load, so that case is still repaired by the reconnect check and the nightly drift check, not straight away.
+- No setting changes. Rollback: reinstall the previous house build.
+
 ## Unreleased (HV-255)
 
 House build (Dutch365/home-voice-hub#493). Controller only; no firmware update.
