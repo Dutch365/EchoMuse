@@ -169,6 +169,11 @@ async def _ingress_only_middleware(request: web.Request, handler):
                 )
                 and em_internal_install.peer_in_ha_net(request.remote)):
             return await handler(request)
+        # Liveness (#953): Supervisor's watchdog and the Docker HEALTHCHECK
+        # probe it directly, never through ingress. It reads nothing and
+        # returns only "ok", so it needs no network gate; GET only.
+        if (request.method, request.path) == ("GET", "/api/health"):
+            return await handler(request)
         log.warning("Rejected non-ingress request from %s", request.remote)
         raise web.HTTPForbidden(text="Home Assistant Ingress is required")
     return await handler(request)

@@ -30,6 +30,7 @@ log = logging.getLogger("echomuse.api")
 
 
 def register(app: web.Application) -> None:
+    app.router.add_get("/api/health",           _get_health)
     app.router.add_get("/api/support/bundle",  _get_support_bundle)
     app.router.add_get("/api/system/status",    _get_system_status)
     app.router.add_get("/api/system/config",    _get_system_config)
@@ -40,6 +41,24 @@ def register(app: web.Application) -> None:
 # a startup line survives a day of chatter, small enough that six devices do
 # not bury the controller's own log.
 DEVICE_LOG_LINES = 120
+
+
+async def _get_health(request: web.Request) -> web.Response:
+    """
+    GET /api/health — liveness for Supervisor's add-on watchdog and the
+    image's Docker HEALTHCHECK (#953).
+
+    Answered on the event loop with nothing awaited: no database, no file, no
+    device. What it proves is that the loop is turning; a controller wedged on
+    a blocking call cannot answer, and the watchdog restarts it. Anything
+    slower would make a busy-but-healthy controller look dead, and a restart
+    drops every Echo's link.
+
+    Public (tests/test_route_auth.py PUBLIC) because it returns nothing but
+    "ok", and let through _ingress_only_middleware because neither prober
+    comes through the ingress gateway.
+    """
+    return web.Response(text="ok", content_type="text/plain")
 
 
 @auth.require_auth

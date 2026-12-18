@@ -123,7 +123,7 @@ ENV EM_CONTROLLER_VERSION=$EM_CONTROLLER_VERSION
 # Controller source
 # Every controller module in one layer: one COPY per module reached the
 # builder's 127-layer limit ("max depth exceeded") as em_controller was split.
-COPY em_*.py version.py ./
+COPY em_*.py version.py healthcheck.py ./
 # ESPHome native API subpackage (frame protocol, message registry, vendored protobuf)
 COPY esphome/ ./esphome/
 # Device payloads (start_server.sh etc.) — canonical copies served to devices
@@ -176,6 +176,15 @@ RUN EARCH="$(dpkg --print-architecture)" && case "$EARCH" in amd64) EPKG=linux-x
 # The add-on sets its own DB_PATH (/data), which overrides this.
 ENV DB_PATH=/app/data/echomuse.db
 RUN mkdir -p /app/data
+# Liveness (#953): a wedged event loop leaves the process up and every Echo
+# silent. Conservative on purpose — a restart drops every device link, so a
+# transient stall must never trigger one: 3 misses 30s apart (~90-120s of a
+# loop that cannot answer a no-I/O route) after a 60s start grace. Probed with
+# the stdlib so it needs nothing curl-shaped, and on the SERVER_HOST/API_PORT
+# the controller actually binds (healthcheck.py). The add-on's own restart is
+# Supervisor's `watchdog:` in config.yaml, against the same route.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD ["python", "healthcheck.py"]
 # em_start.py bridges /data/options.json (Home Assistant add-on config) into
 # the env vars em_controller.py already reads, then execs into it — a no-op
 # outside the add-on, where /data/options.json doesn't exist.

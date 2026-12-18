@@ -26,6 +26,7 @@ PUBLIC = {
     "_post_login",
     "_post_ingress_login",  # gated by em_ingressauth.decide
     "_post_logout",         # a no-op without a session
+    "_get_health",          # liveness probe; returns only "ok" (#953)
 }
 
 # WebSocket upgrades cannot carry the Authorization header from a browser, so
