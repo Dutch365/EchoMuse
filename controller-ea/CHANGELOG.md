@@ -189,6 +189,16 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## Unreleased (HV-263)
+
+House build. Controller only; no firmware update.
+
+### Fixed
+
+- **An announcement that arrives while a timer is ringing is now heard in full** (upstream #373). It used to play over a chime already in progress and come out inaudible. Now it waits for that chime to finish (10 seconds at most), the alarm stays quiet while it plays, and the alarm starts ringing again afterwards. A wake word spoken to stop the alarm still works during and after the announcement.
+- **A controller that hangs is now restarted automatically** (upstream #953). The add-on asks Home Assistant's watchdog to check `/api/health`, and the Docker image has a matching health check. A restart happens only after about two minutes of no answer, so a busy moment does not drop the Dots.
+- No setting changes. Rollback: reinstall the previous house build.
+
 ## Unreleased (HV-260)
 
 House build (Dutch365/home-voice-hub#494). Controller only; no firmware update. Four upstream EchoMuse fixes, ported by hand.

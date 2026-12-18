@@ -46,6 +46,12 @@ arch:
 host_network: true
 ingress: true
 ingress_port: 8768
+# Supervisor restarts the add-on when this stops answering (#953): a wedged
+# event loop leaves the container running and every Echo silent. [PORT:8768]
+# is the container port, the same one as ingress_port (API_PORT is fixed in
+# the add-on). /api/health is let through _ingress_only_middleware because
+# this probe does not come through the ingress gateway.
+watchdog: "http://[HOST]:[PORT:8768]/api/health"
 # Admin-only sidebar entry. This is Supervisor's default, set explicitly
 # because the dashboard authenticates whoever Home Assistant forwards
 # (em_ingressauth) and proxies a root shell to every device — so a change to

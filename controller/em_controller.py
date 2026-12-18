@@ -75,6 +75,7 @@ import websockets
 from websockets.asyncio.server import ServerConnection as WebSocketServerProtocol
 
 import em_db as db
+import em_announce_yield
 import em_startspread
 import em_events
 import em_credentials
@@ -522,6 +523,10 @@ class Device:
         # buffer. Anything that must not write over live audio has to test
         # this, not `speaking`.
         self.speaker_busy = 0
+        # Announcements in progress; the timer ring starts no burst while
+        # this is non-zero (#373, em_announce_yield). Kept apart from
+        # timer_alarm_hold_t, which is a wake-word dismissal's deadline.
+        self.announce_yield = 0
 
         # Transient state — read by em_device_view.merge_device()
         self.speaking  = False
@@ -2522,7 +2527,9 @@ async def _ring_timer_alarm(device: Device) -> None:
             #
             # Held: a wake word was heard, and the ring stays silent until
             # the hold is released or runs out (_hold_alarms).
-            if device.speaker_busy or device.timer_alarm_held:
+            # Yielding: an announcement is waiting for, or playing on, the
+            # plane (#373, em_announce_yield).
+            if not em_announce_yield.ring_may_write(device):
                 await asyncio.sleep(0.1)
                 continue
             in_turn = device.voice_lock.locked()
@@ -2538,6 +2545,11 @@ async def _ring_timer_alarm(device: Device) -> None:
                 # listening ring the moment the user starts speaking.
                 if device.led_anim_capable:
                     await device.send_led_anim(dict(em_timers.TIMER_ANIM))
+                # Asked again: an announcement can arrive during the repaint
+                # above, and nothing may await between this and the playback
+                # raising speaker_busy.
+                if not em_announce_yield.ring_may_write(device):
+                    continue
             await _run_post_turn_playback(device, pcm)
             if device.timer_alarm_held:
                 continue  # cut short by a hold, which is not a dismissal
@@ -5579,33 +5591,39 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             # 12:02:32 killed the next seven announcements over three
             # minutes. An announcement is a new action and nothing that set
             # that flag earlier has any claim on it.
-            _d.cancel_event.clear()
-            await em_player.interrupt(_d.device_id)
-            await _d.mic_stop()
-            # The ring a spoken reply gets (#779): an announcement, and the
-            # opening message of a conversation HA starts, played with the
-            # ring dark. The length is known here, so one TTL covers it.
-            ring = em_scenes.announcement_ring(
-                capable=_d.led_anim_capable,
-                turn_running=_d.voice_lock.locked(),
-                alarm_ringing=_d.timer_alarm_ringing)
-            if ring:
-                meter = dict(_d.led_scene["meter_anim"])
-                meter["ttlSec"] = em_scenes.meter_ttl(
-                    len(pcm_bytes) / (SPEAKER_RATE * 2))
-                await _d.send_led_anim(meter)
-            try:
-                await _run_post_turn_playback(_d, pcm_bytes)
-            finally:
+            #
+            # #373: a ringing timer yields first. announcement_turn holds the
+            # ring off and lets a chime already on the plane finish (bounded),
+            # so the clear below cannot stomp on that burst's cancel signal and
+            # the two 0x02 streams never interleave. No alarm: no wait.
+            async with em_announce_yield.announcement_turn(_d):
+                _d.cancel_event.clear()
+                await em_player.interrupt(_d.device_id)
+                await _d.mic_stop()
+                # The ring a spoken reply gets (#779): an announcement, and the
+                # opening message of a conversation HA starts, played with the
+                # ring dark. The length is known here, so one TTL covers it.
+                ring = em_scenes.announcement_ring(
+                    capable=_d.led_anim_capable,
+                    turn_running=_d.voice_lock.locked(),
+                    alarm_ringing=_d.timer_alarm_ringing)
                 if ring:
-                    await leds_off(_d)
-                await _d.mic_start()
-                await em_player.resume_interrupted(_d.device_id)
-            # Whether the audio actually reached the speaker. Something that
-            # cancelled mid-playback (a mute, a button) means the user did
-            # not hear it, and telling HA it finished successfully would be
-            # untrue — it is the one thing the announcement reply reports.
-            return not _d.cancel_event.is_set()
+                    meter = dict(_d.led_scene["meter_anim"])
+                    meter["ttlSec"] = em_scenes.meter_ttl(
+                        len(pcm_bytes) / (SPEAKER_RATE * 2))
+                    await _d.send_led_anim(meter)
+                try:
+                    await _run_post_turn_playback(_d, pcm_bytes)
+                finally:
+                    if ring:
+                        await leds_off(_d)
+                    await _d.mic_start()
+                    await em_player.resume_interrupted(_d.device_id)
+                # Whether the audio actually reached the speaker. Something that
+                # cancelled mid-playback (a mute, a button) means the user did
+                # not hear it, and telling HA it finished successfully would be
+                # untrue — it is the one thing the announcement reply reports.
+                return not _d.cancel_event.is_set()
         async def _send_volume_set(level: int, _d=_device_ref) -> None:
             await _d.send_control({"type": "volume_set", "level": level})
         async def _ring_alarm(_d=_device_ref) -> None:
