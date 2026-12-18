@@ -172,8 +172,8 @@ options:
   arbitration_takeover_max_ms: 250
   arbitration_takeover_margin_db: 6
   # A second Dot starting the same wake phrase inside this many seconds
-  # waits out Home Assistant's duplicate-wake cooldown. The earlier
-  # pipeline is cancelled when it has no transcript. Off starts immediately.
+  # waits out Home Assistant's duplicate-wake cooldown. The earlier Dot's
+  # pipeline is left running (HV-255). Off starts immediately.
   ha_wake_cooldown: true
   ha_wake_cooldown_s: 2.05
   # Shadow logs a composite wake score beside the loudness winner.

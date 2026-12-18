@@ -275,6 +275,16 @@ def arbiter(key: str = "") -> em_arbiter.WakeArbiter:
     return arb
 
 
+def contested_arbiter(phrase: str) -> em_arbiter.WakeArbiter:
+    """The arbiter that contested `phrase`, for mark_pipeline_started.
+
+    A personal phrase's own arbiter when it has one, else the primary's
+    (the house word, a button turn). Never creates an arbiter.
+    """
+    arb = _arbiters.get(phrase) if phrase else None
+    return arb if arb is not None else em_state.wake_arbiter
+
+
 def release(device_id: str) -> None:
     """Drop every claim this device holds, whatever the phrase."""
     em_state.wake_arbiter.release(device_id)

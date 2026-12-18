@@ -843,9 +843,9 @@ def test_1039_clearer_late_claim_takes_over_before_the_pipeline():
     assert record["reason"] == "late_loser"
 
 
-def test_ha_cooldown_delays_the_second_dot_and_cancels_the_first():
-    """A at t=0, B at t=1.997. B starts at or after 2.05, A is cancelled,
-    and B is handed the audio it buffered while waiting."""
+def test_ha_cooldown_delays_the_second_dot_and_never_cancels_the_first():
+    """A at t=0, B at t=1.997. B starts at or after 2.05, A is NEVER
+    cancelled (HV-255), and B is handed the audio it buffered while waiting."""
     import em_arbiter
 
     class FakeHA:
@@ -872,10 +872,9 @@ def test_ha_cooldown_delays_the_second_dot_and_cancels_the_first():
             now = loop.time()
             plan = guard.plan(phrase, device, now, cooldown, True)
             buffered = list(frames)
+            assert set(plan) == {"wait_s"}, "the plan never names a Dot to cancel"
             if plan["wait_s"] and not em_arbiter.buffer_allows(len(buffered), 256, plan["wait_s"]):
                 return "ha_cooldown", ha
-            if plan["cancel"] and device != plan["cancel"]:
-                ha.cancel(plan["cancel"])
             if plan["wait_s"] > 0:
                 await asyncio.sleep(plan["wait_s"])
                 buffered.append(b"during-wait")
@@ -890,7 +889,7 @@ def test_ha_cooldown_delays_the_second_dot_and_cancels_the_first():
         return ha
 
     ha = run(main())
-    assert ha.cancelled == ["MBA"]
+    assert ha.cancelled == []
     assert [s[0] for s in ha.starts] == ["MBA", "MBR"]
     assert ha.starts[1][1] == [b"b0", b"during-wait"]
     assert ha.starts[1][2] >= 2.05

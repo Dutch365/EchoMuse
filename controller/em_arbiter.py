@@ -665,8 +665,9 @@ def decision_record(contest_id: int, claims: list, winner: str | None,
 class HaWakeCooldown:
     """Last Home Assistant pipeline start for each wake phrase.
 
-    A second Dot inside `cooldown_s` waits, and the earlier pipeline is
-    cancelled when it has not produced a transcript. `enabled` false skips it.
+    A second Dot inside `cooldown_s` waits out the rest. The earlier Dot's
+    pipeline is never cancelled or aborted (HV-255): two people in two rooms
+    saying the same phrase both get a turn. `enabled` false skips it.
     """
 
     def __init__(self) -> None:
@@ -676,32 +677,38 @@ class HaWakeCooldown:
         self._by_phrase.clear()
 
     def note_start(self, phrase: str, device_id: str, now: float) -> None:
+        """Record a start, keeping another Dot's previous start as `prior`.
+
+        HA's duplicate check counts from that earlier start, so on_duplicate
+        waits out what is left of it, not a fresh cooldown from this one.
+        """
         if not phrase:
             return
-        self._by_phrase[phrase] = {"device": device_id, "started": now, "stt": False}
-
-    def note_stt(self, phrase: str, device_id: str) -> None:
         row = self._by_phrase.get(phrase)
-        if row is not None and row["device"] == device_id:
-            row["stt"] = True
+        prior = row["started"] if row is not None and row["device"] != device_id else None
+        self._by_phrase[phrase] = {"device": device_id, "started": now, "prior": prior}
 
     def plan(self, phrase: str, device_id: str, now: float, cooldown_s: float,
              enabled: bool = True) -> dict:
         if not enabled or not phrase or cooldown_s <= 0:
-            return {"wait_s": 0.0, "cancel": None}
+            return {"wait_s": 0.0}
         row = self._by_phrase.get(phrase)
         if row is None or row["device"] == device_id:
-            return {"wait_s": 0.0, "cancel": None}
-        remain = cooldown_s - (now - row["started"])
-        if remain <= 0:
-            return {"wait_s": 0.0, "cancel": None}
-        return {"wait_s": remain, "cancel": None if row["stt"] else row["device"]}
+            return {"wait_s": 0.0}
+        return {"wait_s": max(0.0, cooldown_s - (now - row["started"]))}
 
     def on_duplicate(self, phrase: str, now: float, cooldown_s: float) -> float:
-        """Seconds to wait before retrying a duplicate_wake_up_detected start."""
+        """Seconds to wait before retrying a duplicate_wake_up_detected start.
+
+        From another Dot's prior start while that is inside the cooldown;
+        otherwise (a same-Dot rapid re-wake) from this start.
+        """
         row = self._by_phrase.get(phrase)
         if row is None:
             return 0.0
+        prior = row.get("prior")
+        if prior is not None and now - prior < cooldown_s:
+            return max(0.0, cooldown_s - (now - prior))
         return max(0.0, cooldown_s - (now - row["started"]))
 
 
@@ -742,57 +749,63 @@ def note_pipeline_error(satellite, data: dict) -> None:
     satellite._tts_abort.set()
 
 
-async def guard_ha_start(device, phrase: str, cancel_turn) -> bool:
-    """Wait out HA's per-phrase cooldown, then mark the pipeline as started.
+async def guard_ha_start(device, phrase: str, arbiter) -> bool:
+    """Wait out HA's per-phrase cooldown, then mark `arbiter`'s pipeline started.
 
+    `arbiter` is the WakeArbiter that contested `phrase`
+    (em_multiwake.contested_arbiter; resolved by the caller, as this base
+    module may not import em_multiwake).
+    Never cancels or aborts any Dot's pipeline (HV-255): the earlier Dot
+    keeps its turn and this one starts once the cooldown has passed, handed
+    the frames it buffered meanwhile.
     False: the mic queue cannot hold the wait. The turn logs ha_cooldown
     and does not call Home Assistant. Frames already queued stay queued.
     """
-    import em_state
     settings = nearest_settings()
     if phrase and settings["ha_wake_cooldown"]:
-        now = time.monotonic()
-        plan = ha_cooldown.plan(
-            phrase, device.device_id, now, settings["ha_wake_cooldown_s"], True)
-        wait_s = plan["wait_s"]
+        wait_s = ha_cooldown.plan(
+            phrase, device.device_id, time.monotonic(),
+            settings["ha_wake_cooldown_s"], True)["wait_s"]
         if wait_s > 0 and not buffer_allows(
                 device.voice_queue.qsize(), device.voice_queue.maxsize, wait_s):
             log.info("[%s] reason=ha_cooldown — mic buffer cannot hold %.0fms",
                      device.device_id, wait_s * 1000)
             device.last_turn_outcome = "ha_cooldown"
             return False
-        if plan["cancel"]:
-            cancel_turn(plan["cancel"], abort_ha=True, reason="ha_cooldown")
         if wait_s > 0:
             log.info("[%s] waiting %.0fms for HA wake cooldown on %r",
                      device.device_id, wait_s * 1000, phrase)
             await asyncio.sleep(wait_s)
         ha_cooldown.note_start(phrase, device.device_id, time.monotonic())
-    em_state.wake_arbiter.mark_pipeline_started()
+    arbiter.mark_pipeline_started()
     return True
 
 
 async def after_ha_start(device, satellite, phrase, trace, run_turn,
                          preroll_discard, on_thinking, post_turn_play) -> None:
-    """Retry once on duplicate_wake_up_detected, or record that STT arrived."""
-    if phrase and getattr(satellite, "_duplicate_retry", False):
-        settings = nearest_settings()
-        delay = ha_cooldown.on_duplicate(
-            phrase, time.monotonic(), settings["ha_wake_cooldown_s"])
-        log.info("[%s] reason=ha_cooldown duplicate wake; retrying in %.0fms",
-                 device.device_id, delay * 1000)
-        if delay > 0:
-            await asyncio.sleep(delay)
-        satellite._duplicate_retry = False
-        ha_cooldown.note_start(phrase, device.device_id, time.monotonic())
-        await run_turn(
-            device=device, preroll_discard=preroll_discard,
-            on_thinking=on_thinking, post_turn_play=post_turn_play,
-            trace=trace, wake_word_phrase=phrase)
+    """Retry once on duplicate_wake_up_detected, if the mic buffer can hold the wait."""
+    if not (phrase and getattr(satellite, "_duplicate_retry", False)):
         return
-    text = "" if trace is None else (trace.stt_text or "")
-    if phrase and text.strip():
-        ha_cooldown.note_stt(phrase, device.device_id)
+    settings = nearest_settings()
+    delay = ha_cooldown.on_duplicate(
+        phrase, time.monotonic(), settings["ha_wake_cooldown_s"])
+    if delay > 0 and not buffer_allows(
+            device.voice_queue.qsize(), device.voice_queue.maxsize, delay):
+        log.info("[%s] reason=ha_cooldown duplicate wake — mic buffer cannot hold %.0fms",
+                 device.device_id, delay * 1000)
+        device.last_turn_outcome = "ha_cooldown"
+        satellite._duplicate_retry = False
+        return
+    log.info("[%s] reason=ha_cooldown duplicate wake; retrying in %.0fms",
+             device.device_id, delay * 1000)
+    if delay > 0:
+        await asyncio.sleep(delay)
+    satellite._duplicate_retry = False
+    ha_cooldown.note_start(phrase, device.device_id, time.monotonic())
+    await run_turn(
+        device=device, preroll_discard=preroll_discard,
+        on_thinking=on_thinking, post_turn_play=post_turn_play,
+        trace=trace, wake_word_phrase=phrase)
 
 
 def append_decision(record: dict, path: str | None) -> None:
