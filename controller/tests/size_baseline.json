@@ -1,8 +1,8 @@
 {
  "files": {
-  "em_controller.py": 6425,
+  "em_controller.py": 6434,
   "em_db.py": 3460,
-  "em_esphome.py": 3702
+  "em_esphome.py": 3727
  },
  "functions": {
   "em_controller.Device.__init__": 390,
@@ -11,11 +11,11 @@
   "em_controller._run_voice_locked": 434,
   "em_controller._stream_listen": 680,
   "em_controller.handle_control": 597,
-  "em_controller.handle_data": 190,
+  "em_controller.handle_data": 195,
   "em_db.record_device_stats": 206,
   "em_device_view.merge_device": 178,
   "em_esphome.EchoMuseSatellite._handle_voice_event": 216,
-  "em_esphome.EchoMuseSatellite._stream_mic_audio": 387,
+  "em_esphome.EchoMuseSatellite._stream_mic_audio": 412,
   "em_esphome.EchoMuseSatellite.handle_message": 345,
   "em_esphome.EchoMuseSatellite.run_esphome_voice_turn": 387,
   "em_ota._run_update_locked": 229,

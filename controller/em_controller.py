@@ -5127,6 +5127,10 @@ async def _on_listen_state(device: Device, msg: dict) -> None:
         if after.state == em_listen.STATE_DEGRADED:
             em_dbwriter.submit(db.log_device, device_id, "warning", "device",
                           f"Wake word unavailable, button only: {after.reason}")
+            # The Echo's own report outranks the reconcile debounce
+            # (upstream #1355, HV-260): a reason naming a wake word file
+            # starts a repair now.
+            em_reconcile.on_degraded(device_id, device, after.reason)
     # #776: a wake word stored OFF, on firmware that
     # cannot stop at the crossing, opens a session on every
     # wake that the controller then closes — while Home
@@ -5987,7 +5991,12 @@ async def handle_data(ws: WebSocketServerProtocol, secure: bool = False):
             await ws.close()
             return
 
-        device.data_ws = ws
+        replaced, device.data_ws = device.data_ws, ws
+        if replaced is not None and replaced is not ws:
+            # Upstream #751 (HV-260): a redial means the old link is dead;
+            # left open it lasts to the ping timeout. Playback carries on over
+            # this connection; the old handler's finally leaves data_ws alone.
+            em_tasks.spawn(replaced.close(code=1000, reason="replaced"))
         # The connection bridge rides this plane: ask what the device holds
         # now that there is somewhere for the answer to arrive.
         em_tasks.spawn(em_ble_proxy.sync_slots(device.device_id))
