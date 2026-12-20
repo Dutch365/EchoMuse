@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased (HV-317)
+
+House build (Dutch365/home-voice-hub#543). Controller only; no firmware update.
+
+### Fixed
+
+- **An announcement that cuts in while a Leo is still listening no longer leaves that turn stuck for up to 30 seconds** (upstream #1390). When Home Assistant cancels a turn mid-listen to play an announcement, the turn now ends right away as superseded, the microphone stream stops, and the announcement plays normally. A turn that fails because speech could not be understood is still reported as a failure, as before.
+
+### Added
+
+- **A controller check for a Leo that goes deaf while it is listening.** If no microphone audio arrives from a Leo for about 5 seconds during the listening part of a voice turn, the turn ends as `mic_silent`, Home Assistant's run is aborted (so it never acts on a cut-off command), the microphone stream is restarted the usual way, and a warning is written to the log and the device log (an error if it happens again within 10 minutes). It stands down for muted Leos, private or button listening, a dropped connection, and after 3 trips in 10 minutes. The firmware fixes for the deaf-microphone bug (upstream #1396, #1397) are still planned for the next Dot firmware update.
+- No setting changes. Rollback: reinstall the previous house build.
+
 ## Unreleased (HV-263)
 
 House build. Controller only; no firmware update.

@@ -52,7 +52,7 @@ NEEDS_CAPABILITY: dict[str, str] = {
 # Turn outcomes that mean the person got no answer.
 FAILED_OUTCOMES = frozenset({
     "no_ha", "tts_error", "no_tts", "timeout", "stream_timeout",
-    "pipeline_refused", "silent_reply",
+    "pipeline_refused", "silent_reply", "mic_silent",
 })
 
 MIN_TURNS = 5             # below this a rate says nothing
