@@ -99,6 +99,8 @@ import em_tasks
 import em_timers
 import em_noreply
 import em_turnclock, em_reliability
+import em_micwatch
+import em_dbwriter
 import em_volume
 import em_wakeword
 import em_output_mute
@@ -476,6 +478,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # close the turn quietly instead of waiting on a TTS response that
         # was never going to come.
         self._no_speech_timeout = False
+        self._stt_started = self._mic_silent = False  # per turn; see the reset
         # C1 fix (2026-07-05 review): set on STT_VAD_END and on ERROR —
         # tells _stream_mic_audio that HA has already ended its side of the
         # turn, so continuing to feed it audio is pointless. Without this,
@@ -994,7 +997,10 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 return
             log.debug(f"[{self._log_name}] Aborted run drained — our RUN_START seen")
 
-        if event_type == ET.VOICE_ASSISTANT_STT_VAD_START:
+        if event_type == ET.VOICE_ASSISTANT_STT_START:
+            self._stt_started = True
+
+        elif event_type == ET.VOICE_ASSISTANT_STT_VAD_START:
             # HA's model-driven VAD heard speech begin — authoritative
             # counterpart to the controller's SNR-relative check in
             # _stream_mic_audio (covers quiet speech in a noisy room that
@@ -1148,23 +1154,44 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 # against — the overwhelmingly common case.
                 self._run_finished = True
                 self._tts_event.set()
-            elif self._stt_ended:
-                # HA ended the run between STT and the intent's result, which
-                # is HA cancelling its own pipeline: ask_question, announce
-                # and start_conversation all open with
+            elif self._stt_started and not self._pipeline_error:
+                # HA ended the run after STT began and before the intent's
+                # result, which is HA cancelling its own pipeline:
+                # ask_question, announce and start_conversation all open with
                 # _cancel_running_pipeline(). When the turn's own intent is
                 # what asked (#506), that is this run, the question follows
                 # 2ms later, and waiting out the reply timeout holds the
-                # voice lock the question needs. The premature RUN_END this
-                # guard is for arrives before STT_START, so STT_END tells the
-                # two apart. Measured 2026-10-12 on 15LE, twice: STT result,
-                # RUN_END +5ms, AnnounceRequest +7ms, then 30s of nothing.
+                # voice lock the question needs. An announcement can also
+                # cancel while the user is still speaking, BEFORE STT_END
+                # (upstream #1390), so STT_START is the marker: the premature
+                # RUN_END this guard is for arrives before it. Measured
+                # 2026-10-12 on 15LE, twice: STT result, RUN_END +5ms,
+                # AnnounceRequest +7ms, then 30s of nothing.
+                #
+                # Not after an ERROR: HA's own failure sequence is STT_START,
+                # ERROR (stt-no-text-recognized, ...), RUN_END, and that
+                # RUN_END is the failed run closing, not a cancel. Marking it
+                # superseded recorded STT failures as `superseded` and skipped
+                # AnnounceFinished, leaving HA's satellite in "Responding".
+                # The ERROR has already released both waiters
+                # (em_arbiter.note_pipeline_error), so leaving this RUN_END to
+                # the branch below cannot reintroduce the 30s wait.
                 log.info(
-                    f"[{self._log_name}] HA ended the run before the intent "
-                    f"finished — ending the turn"
+                    f"[{self._log_name}] HA ended the run after STT started "
+                    f"but before the intent finished — ending the turn"
                 )
                 self._run_finished = True
                 self._ha_ended_early = True
+                # Stop the mic stream too: HA will not read another sample of
+                # a cancelled run. Both flags, as the never-started branch
+                # above: _ha_vad_end alone is HOLDABLE in _stream_mic_audio
+                # (honor_ha_vad_end defers it while our gate still hears
+                # speech, up to its 15s cap), and mid-sentence is exactly
+                # when this RUN_END lands. _ha_audio_closed makes the stop
+                # unconditional. After STT_END both are already set, so the
+                # #506 case is unchanged.
+                self._ha_vad_end.set()
+                self._ha_audio_closed = True
                 self._tts_event.set()
             else:
                 log.debug(
@@ -1391,6 +1418,9 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         self._answer_only           = bool(
             trace is not None and trace.trigger == CONVERSATION_TRIGGER
         )
+        # STT_START seen: HA's pipeline is past the point where the known
+        # premature RUN_END arrives (upstream #1390, RUN_END branch).
+        self._stt_started           = False
         self._run_started           = False
         self._run_finished          = False
         self._ha_ended_early        = False
@@ -1403,6 +1433,10 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         self._barrier.begin_turn()
         self._continue_conversation = False
         self._no_speech_timeout     = False
+        # Set by _stream_mic_audio when em_micwatch found the Dot's stream
+        # dead mid-listen (HV-317): no TTS wait, and teardown aborts HA's
+        # run rather than send it a truncated command.
+        self._mic_silent            = False
         self._ha_vad_end.clear()
         self._ha_vad_deferred = False
         self._ha_audio_closed = False
@@ -1506,6 +1540,14 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                 # caught above by _ha_never_started, so reaching here means
                 # HA was listening and nobody spoke.
                 if trace: trace.outcome = "no_speech"
+                return
+
+            if self._mic_silent:
+                # The Dot went deaf mid-listen (em_micwatch). Nothing more is
+                # coming from it, so do not wait on a reply; the finally
+                # aborts HA's run and the caller's mic_stop + mic_start is
+                # the repair.
+                if trace: trace.outcome = em_micwatch.OUTCOME
                 return
 
             # ── Wait for TTS response (or RUN_END / error / timeout) ──────
@@ -1720,6 +1762,34 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     pass  # dashboard notification is best-effort
             log.info(f"[{self._log_name}] ESPHome voice turn complete")
 
+    def _mic_went_silent(self, device, watch) -> bool:
+        """Ask em_micwatch about this pass; log and flag a dead stream.
+
+        True means end the listening phase now. Logged as WARNING and to the
+        device log (the dashboard's per-device log), and the turn is recorded
+        with outcome `mic_silent` in the Activity tab — existing surfaces
+        only, nothing is played or sent anywhere new.
+        """
+        now = time.monotonic()
+        fire, why = watch.check(now, device, device.voice_queue.qsize())
+        if not why:
+            return False
+        if not fire:
+            log.warning(f"[{self._log_name}] Silent-mic watchdog standing down "
+                        f"this turn ({why}) — the turn's own caps apply")
+            return False
+        trips = watch.trips(now)
+        msg = (f"Microphone went silent while listening ({why}) — ending the "
+               f"turn and restarting the mic stream")
+        if trips > 1:
+            msg += (f"; {trips} times in {em_micwatch.WINDOW_S / 60:.0f} min, "
+                    f"a Dot reboot may be needed")
+        (log.error if trips > 1 else log.warning)(f"[{self._log_name}] {msg}")
+        em_dbwriter.submit(db.log_device, device.device_id,
+                           "error" if trips > 1 else "warn", "controller", msg)
+        self._mic_silent = True
+        return True
+
     async def _stream_mic_audio(self, device, preroll_discard: int = VOICE_PREROLL_DISCARD) -> None:
         """
         Pull PCM frames from device.voice_queue and send them to HA as
@@ -1838,6 +1908,8 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # hit, which is the same arithmetic the barge watcher already runs per
         # frame throughout playback.
         clock = em_turnclock.ListenClock()
+        # Silent-mic watchdog (HV-317): a stream that stops mid-listen.
+        watch = em_micwatch.TurnWatch(getattr(device, "device_id", ""), turn_start)
 
         # Speech gate (em_speechgate): audio is held until Silero hears speech,
         # so a turn nobody speaks in sends HA nothing to transcribe. Once
@@ -1898,6 +1970,11 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                             self._send_one(api_pb2.VoiceAssistantAudio(data=b"", end=True))
                         return
 
+                # Before the no-speech check: a dead stream also looks like
+                # no speech, and the label should name the fault.
+                if self._mic_went_silent(device, watch):
+                    return
+
                 # No-speech timeout: if nothing above the room's noise floor has
                 # arrived within NO_SPEECH_TIMEOUT seconds, treat as accidental
                 # wake and close quietly. Once speech is detected, HA's VAD owns
@@ -1915,6 +1992,12 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     no_speech_timeout=em_reliability.no_speech_limit(
                         device, em_turnclock.NO_SPEECH_TIMEOUT),
                 )
+                if give_up and watch.stalled(time.monotonic(), device,
+                                             device.voice_queue.qsize()):
+                    # Frames are MISSING, so "nobody spoke" would be a
+                    # verdict on audio that never arrived. Held until they
+                    # resume (jitter) or em_micwatch calls the stream dead.
+                    give_up = False
                 if give_up:
                     log.info(
                         f"[{self._log_name}] {why} — closing HA pipeline "
@@ -2006,6 +2089,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                     self._enter_thinking()
                     return
 
+                watch.heard(time.monotonic())
                 if preroll_remaining > 0:
                     preroll_remaining -= 1
                     log.debug(f"[{self._log_name}] Preroll discard: skipped frame ({preroll_remaining} remaining)")

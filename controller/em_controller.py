@@ -1678,6 +1678,7 @@ _OUTCOME_ANIM = {
     "tts_error":     "error_anim",
     "timeout":       "error_anim",
     "stream_timeout": "error_anim",
+    "mic_silent":    "error_anim",  # the Dot went deaf mid-listen (em_micwatch)
     # Not an error — HA took the wake word and ended the run deliberately,
     # which the satellite setup flow does on every prompt. Needs a cue
     # because the turn is over in milliseconds: without one the ring lights
