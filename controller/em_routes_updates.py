@@ -25,6 +25,7 @@ import em_state
 import em_tasks
 from version import VERSION as CONTROLLER_VERSION
 from version import compare as _compare_versions
+import version
 
 log = logging.getLogger("echomuse.api")
 
@@ -123,12 +124,28 @@ async def _post_device_update(request: web.Request) -> web.Response:
     # `force` exists because re-flashing the SAME version is a real repair —
     # a corrupt slot is fixed by writing it again — so this must never become
     # a wall between an operator and their own device.
-    if (release["version"] and row["firmware_ver"] == release["version"]
-            and not body.get("force")):
+    refusal = version.install_refusal(
+        row["firmware_ver"], release["version"], bool(body.get("force")))
+    if refusal == "already_running":
         return em_http.error(
             "already_running",
             f"This device is already running {release['version']}. "
             f"Pass force to install it again.",
+            409,
+        )
+    if refusal == "house_build":
+        return em_http.error(
+            "house_build",
+            f"This device runs the house build {row['firmware_ver']}; "
+            f"{release['version']} is not one and would remove the house "
+            f"features. Pass force to install it.",
+            409,
+        )
+    if refusal == "ahead":
+        return em_http.error(
+            "ahead_of_release",
+            f"This device runs {row['firmware_ver']}, newer than "
+            f"{release['version']}. Pass force to downgrade it.",
             409,
         )
 
@@ -416,11 +433,16 @@ async def _post_deploy_all(request: web.Request) -> web.Response:
         # real version, so this skip finally covers the fleet-wide re-flash of
         # an engineering build too. `force` overrides it for the repair case,
         # matching the single-device endpoint.
-        if (release["version"] and row["firmware_ver"] == release["version"]
-                and not body.get("force")):
-            skipped.append({"device_id": device_id, "reason": "already_current"})
+        refusal = version.install_refusal(
+            row["firmware_ver"], release["version"], bool(body.get("force")))
+        if refusal:
+            skipped.append({"device_id": device_id, "reason":
+                            {"already_running": "already_current",
+                             "ahead": "ahead_of_release",
+                             "house_build": "house_build"}[refusal]})
             continue
-        if device_id in em_ota.in_progress or device_id in em_ota.queued:
+        if (device_id in em_ota.in_progress or device_id in em_ota.queued
+                or em_emos_ota.busy(device_id)):
             skipped.append({"device_id": device_id, "reason": "update_in_progress"})
             continue
 
