@@ -108,6 +108,12 @@ def extract_binary_version(binary: bytes) -> str | None:
     belongs on the release path, and returning None gets an honest
     `local-<timestamp>` label rather than a confident wrong one.
 
+    A house build carries its work item last (`-hv063`, compile.sh). It is part
+    of the version the device reports, so it is read too: without it a house
+    build looked like someone else's to version.install_refusal, and never like
+    the one a device already runs. Exactly three digits, because Go packs its
+    strings with nothing between them and the next one may start with a digit.
+
     Returns None when nothing matches; the caller labels it
     `local-YYYYMMDD-HHMM` and the reconnect check compares against the
     version the device had BEFORE the push rather than against this.
@@ -115,9 +121,11 @@ def extract_binary_version(binary: bytes) -> str | None:
     import re as _re
     for pattern in (
         # git describe, suffixed form only — see above
-        rb'v\d+\.\d+\.\d+-\d+-g[0-9a-f]{7,40}',
+        rb'v\d+\.\d+\.\d+-\d+-g[0-9a-f]{7,40}(?:-hv\d{3})?',
+        # a house build made exactly on a tag; the -hv suffix makes it ours
+        rb'v\d+\.\d+\.\d+-hv\d{3}',
         # dirty-tree builds, and every binary predating the compile.sh change
-        rb'20\d{6}-\d{4}-[a-z][a-z0-9]*',
+        rb'20\d{6}-\d{4}-[a-z][a-z0-9]*(?:-hv\d{3})?',
     ):
         match = _re.search(pattern, binary)
         if match:

@@ -40,6 +40,26 @@ def test_both_version_schemes_are_recognised(embedded, expected):
     assert _extract()(embedded) == expected
 
 
+@pytest.mark.parametrize("embedded,expected", [
+    (b"\x00v2.19.0-53-gf7df09f-hv063\x00",  "v2.19.0-53-gf7df09f-hv063"),
+    (b"20261222-0700-dev-hv070 junk",        "20261222-0700-dev-hv070"),
+    (b"v1.5.3\x00v2.19.0-hv070\x00v0.41.0",  "v2.19.0-hv070"),
+    # Go packs strings with nothing between them.
+    (b"v2.19.0-53-gf7df09f-hv0632006-01-02", "v2.19.0-53-gf7df09f-hv063"),
+    (b"v2.19.0-53-gf7df09f-hvac",            "v2.19.0-53-gf7df09f"),
+])
+def test_a_house_build_keeps_its_work_item(embedded, expected):
+    """The Dot reports the whole version, -hv suffix included. Read without it,
+    an uploaded house build was refused as "not a house build" on every Dot."""
+    import version
+    got = _extract()(embedded)
+    assert got == expected
+    running = "v2.19.0-50-ge35ec4f-hv063"
+    want = "house_build" if got.endswith("f7df09f") else None
+    if got != "v2.19.0-hv070":  # older than the running build: "ahead"
+        assert version.install_refusal(running, got) == want
+
+
 def test_a_dependency_version_is_never_mistaken_for_ours():
     """
     THE REASON BARE vX.Y.Z IS NOT MATCHED.
