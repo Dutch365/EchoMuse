@@ -133,6 +133,14 @@ async def _post_device_update(request: web.Request) -> web.Response:
             f"Pass force to install it again.",
             409,
         )
+    if refusal == "house_build":
+        return em_http.error(
+            "house_build",
+            f"This device runs the house build {row['firmware_ver']}; "
+            f"{release['version']} is not one and would remove the house "
+            f"features. Pass force to install it.",
+            409,
+        )
     if refusal == "ahead":
         return em_http.error(
             "ahead_of_release",
@@ -429,8 +437,9 @@ async def _post_deploy_all(request: web.Request) -> web.Response:
             row["firmware_ver"], release["version"], bool(body.get("force")))
         if refusal:
             skipped.append({"device_id": device_id, "reason":
-                            "already_current" if refusal == "already_running"
-                            else "ahead_of_release"})
+                            {"already_running": "already_current",
+                             "ahead": "ahead_of_release",
+                             "house_build": "house_build"}[refusal]})
             continue
         if (device_id in em_ota.in_progress or device_id in em_ota.queued
                 or em_emos_ota.busy(device_id)):

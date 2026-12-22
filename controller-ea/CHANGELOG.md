@@ -189,6 +189,19 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## Unreleased (upstream controller fixes, December 2026)
+
+House build. Controller only; no firmware update. Three upstream EchoMuse fixes, plus a house guard.
+
+### Fixed
+
+- **One dashboard tab left open on a sleeping phone can no longer freeze voice turns on every Dot** (upstream #1392). Each update to a tab now has 2 seconds to arrive; a tab that has stopped reading is dropped.
+- **Updating a Dot to an older version now has to be confirmed** (upstream #1394). "Deploy all" skips a Dot that runs a newer build, and one that is in the middle of an emOS update.
+- **"Deploy all" and Update never replace the house firmware with an upstream release** (house addition). The release list is upstream's, so its v2.20.0 counts as an update for a Dot on v2.19.0-53-gf7df09f-hv063, and installing it would remove the personal wake words and the other house features. A Dot on a house build (`-hv` and a number in the version) now takes only another house build unless the update is forced. House builds install as before.
+- The question before a downgrade from an uploaded file can now appear. The dashboard compared the wrong field of the controller's answer, so it showed an error and stopped (also present upstream).
+- **The media player plays only http and https links** (upstream #1398). Anything else is refused and logged, and a playlist cannot pull in another kind of link. Resume and seek reuse the link that was checked when playback started.
+- No setting changes. Rollback: reinstall the previous house build.
+
 ## Unreleased (HV-317)
 
 House build (Dutch365/home-voice-hub#543). Controller only; no firmware update.

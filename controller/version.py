@@ -21,6 +21,7 @@ Resolution order:
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 
 _PREFIX = "controller-"
@@ -151,6 +152,15 @@ def firmware_update(device: str | None, latest: str | None) -> bool:
     return l > d
 
 
+_HOUSE_BUILD = re.compile(r"-hv\d")
+
+
+def is_house_build(text: str | None) -> bool:
+    """A firmware built from this fork, tagged with its HV number
+    (v2.19.0-53-gf7df09f-hv063)."""
+    return bool(text and _HOUSE_BUILD.search(text))
+
+
 def install_refusal(running: str | None, target: str | None,
                     force: bool = False) -> str | None:
     """
@@ -162,11 +172,18 @@ def install_refusal(running: str | None, target: str | None,
     EA and dev-build Echo while the modal (which uses firmware_update) said it
     would leave them alone (persona review 2026-12-19). Unparseable versions
     keep the old rule: only an exact match is refused.
+
+    House addition: "house_build" when the device runs this fork's firmware and
+    the target is not a house build. The release feed is upstream's, so a newer
+    upstream tag (v2.20.0 over v2.19.0-53-gf7df09f-hv063) counts as an update,
+    and "Deploy all" would replace the house firmware on every Dot.
     """
     if force or not target:
         return None
     if running == target:
         return "already_running"
+    if is_house_build(running) and not is_house_build(target):
+        return "house_build"
     d, t = firmware_key(running) if running else None, firmware_key(target)
     if d is not None and t is not None and t < d:
         return "ahead"
