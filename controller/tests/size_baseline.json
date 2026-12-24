@@ -1,8 +1,8 @@
 {
  "files": {
-  "em_controller.py": 6453,
+  "em_controller.py": 6513,
   "em_db.py": 3460,
-  "em_esphome.py": 3811
+  "em_esphome.py": 3813
  },
  "functions": {
   "em_controller.Device.__init__": 394,

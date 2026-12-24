@@ -164,28 +164,103 @@ func TestPickWinnerPrefersRatioAndKeepsOrderOnTie(t *testing.T) {
 	}
 }
 
-// Barge-in is the primary's alone: while the barge bar is in force an extra
-// is still scored only against its own bar, on a single frame — never the
-// lower barge bar.
-func TestAnExtraNeverUsesTheBargeBar(t *testing.T) {
+// Over playback an extra follows the primary's rule (HV-389): the barge bar,
+// two consecutive frames, dated from the first.
+func TestAnExtraUsesTheBargeBarOverPlayback(t *testing.T) {
 	inf := &fakeInferer{score: 0.01}
 	head := &fakeHead{score: 0.01}
 	cb, got := collect()
 	s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
-		{Model: "hey_princess_mermaid", Threshold: 0.65, Personal: true, Cls: head}}, cb)
+		{Model: "hey_grok", Threshold: 0.65, Personal: true, Cls: head}}, cb)
 	defer s.Close()
-	s.SetBargeThreshold(0.1, func() bool { return true })
+	s.SetBargeThreshold(0.25, func() bool { return true })
 	pushAll(t, s, 20)
-	// Above the barge bar, well below its own: nothing.
-	head.set(0.3)
-	pushAll(t, s, 3)
-	if n := len(got()); n != 0 {
-		t.Fatalf("an extra crossed at the barge bar: %+v", got())
+
+	// Isolated frames, one of them over its own bar too: the reply's own
+	// voice does this, and one frame must not cut it.
+	for _, v := range []float32{0.3, 0.01, 0.9, 0.01} {
+		head.set(v)
+		pushAll(t, s, 1)
 	}
-	head.set(0.7)
+	if n := len(got()); n != 0 {
+		t.Fatalf("an extra crossed on isolated frames: %+v", got())
+	}
+
+	head.set(0.3) // over the barge bar, well below its own
+	first := time.Now().Add(-500 * time.Millisecond)
+	b := make([]byte, wakeword.ChunkSamples*2)
+	s.PushBytesAt(b, first)
+	s.PushBytesAt(b, first.Add(80*time.Millisecond))
+	waitFor(t, "the extra at the barge bar", func() bool { return len(got()) == 1 })
+	if c := got()[0]; c.Model != "hey_grok" || c.Threshold != 0.25 || !c.Personal || !c.At.Equal(first) {
+		t.Fatalf("crossing %+v, want hey_grok at 0.25 dated from the first frame", c)
+	}
+}
+
+// Quiet, an extra keeps its own bar on one frame, and the barge bar never
+// raises a bar already below it.
+func TestTheBargeBarOnlyLowersAnExtrasBar(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		playing bool
+		barge   float32
+		score   float32
+		want    int
+	}{
+		{"quiet, below its own bar", false, 0.25, 0.4, 0},
+		{"quiet, over its own bar", false, 0.25, 0.7, 1},
+		{"playing, barge bar above its own", true, 0.9, 0.7, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := &fakeHead{score: 0.01}
+			cb, got := collect()
+			s := NewMultiScorer(&fakeInferer{score: 0.01}, 0.95, "hey_leo", []Extra{
+				{Model: "x", Threshold: 0.65, Cls: head}}, cb)
+			defer s.Close()
+			s.SetBargeThreshold(tc.barge, func() bool { return tc.playing })
+			pushAll(t, s, 20)
+			head.set(tc.score)
+			pushAll(t, s, 1)
+			head.set(0.01)
+			pushAll(t, s, 2)
+			if n := len(got()); n != tc.want {
+				t.Fatalf("%d crossings, want %d", n, tc.want)
+			}
+		})
+	}
+}
+
+// The two frames must come from the SAME head, and must not span a failed
+// frame or a Reset.
+func TestTheTwoFrameRuleIsPerHead(t *testing.T) {
+	a, b := &fakeHead{score: 0.01}, &fakeHead{score: 0.01}
+	cb, got := collect()
+	s := NewMultiScorer(&fakeInferer{score: 0.01}, 0.5, "hey_leo", []Extra{
+		{Model: "a", Threshold: 0.65, Cls: a}, {Model: "b", Threshold: 0.65, Cls: b}}, cb)
+	defer s.Close()
+	s.SetBargeThreshold(0.25, func() bool { return true })
+	pushAll(t, s, 20)
+	a.set(0.3)
 	pushAll(t, s, 1)
-	waitFor(t, "the extra at its own bar", func() bool { return len(got()) == 1 })
-	if c := got()[0]; c.Threshold != 0.65 || c.Primary {
+	a.set(0.01)
+	b.set(0.3)
+	pushAll(t, s, 1)
+	b.mu.Lock()
+	b.fail = true
+	b.mu.Unlock()
+	pushAll(t, s, 1)
+	b.mu.Lock()
+	b.fail = false
+	b.mu.Unlock()
+	pushAll(t, s, 1)
+	s.Reset()
+	pushAll(t, s, 16)
+	if n := len(got()); n != 0 {
+		t.Fatalf("crossed without two consecutive frames of one head: %+v", got())
+	}
+	pushAll(t, s, 1)
+	waitFor(t, "b's second frame", func() bool { return len(got()) == 1 })
+	if c := got()[0]; c.Model != "b" {
 		t.Fatalf("crossing %+v", c)
 	}
 }

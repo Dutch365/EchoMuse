@@ -3450,6 +3450,21 @@ def _wake_heard_at(device: Device, ev: dict) -> float:
     return _wake_dating(device, ev)[0]
 
 
+def _begin_private_check(device: Device, ev: dict, wake) -> asyncio.Task | None:
+    """Start the wake check on the clip this Echo sent with its wake: for a
+    wake that starts a turn, and for a personal phrase that interrupts one."""
+    clip = ev.get("preroll") or b""
+    return em_wakeverify.begin(
+        device_id=device.device_id, score=float(ev["score"]),
+        rms=em_wakeverify.pcm_rms(clip), pcm=clip,
+        streaming=False, has_session=True, device_clip=bool(clip),
+        model=wake.model, phrase=wake.phrase, personal=wake.personal, t0=ev["arrived"],
+        post_audio=lambda: em_multiwake.post_crossing_audio(device.listen_router, ev["session"], min(
+            em_listen.POST_CHECK_MS / 1000 - ev["age_ms"] / 1000.0, em_wakeverify.budget_left_s(
+                em_wakeverify.settings(), ev["arrived"]) / 2)),
+    )
+
+
 async def _private_wake_turn(device: Device, ev: dict) -> None:
     """
     One wake from a privately listening Echo: arbitrate, then run the turn on
@@ -3506,16 +3521,7 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
     # arbitration. It is awaited before listen_ack: that ack is what plays
     # the wake sound, and a rejected wake must not beep. No clip (older
     # firmware) or an empty URL skips the check and accepts.
-    clip = ev.get("preroll") or b""
-    verify = em_wakeverify.begin(
-        device_id=device.device_id, score=float(score),
-        rms=em_wakeverify.pcm_rms(clip), pcm=clip,
-        streaming=False, has_session=True, device_clip=bool(clip),
-        model=wake.model, phrase=wake.phrase, personal=wake.personal, t0=ev["arrived"],
-        post_audio=lambda: em_multiwake.post_crossing_audio(device.listen_router, session, min(
-            em_listen.POST_CHECK_MS / 1000 - age_s, em_wakeverify.budget_left_s(
-                em_wakeverify.settings(), ev["arrived"]) / 2)),
-    )
+    verify = _begin_private_check(device, ev, wake)
     try:
         serves = esphome.can_serve_turn(device.device_id)
         won_by = device.device_id
@@ -3617,43 +3623,94 @@ async def _private_barge(device: Device, ev: dict) -> None:
     same rule as em_barge.decide) and this acts on it exactly as the watcher's
     fire block does. A wake while the user is still speaking is words inside
     the command, and a wake with barge-in off is declined: both are closed.
+
+    Every wake word may barge in (HV-389). A personal phrase still belongs to
+    one person: the reply is cut at once, as for Hey Leo, but its turn starts
+    only once the wake check says who spoke. Rejected, a cut reply stays cut
+    and nothing else happens; while thinking nothing has been cut, so the
+    running turn carries on untouched. The check's budget (at most 2.5s from
+    the wake) ends inside BARGE_DECISION_TIMEOUT_S, so the turn loop never
+    starts the interrupting turn ahead of the answer.
     """
     session = ev["session"]
+    wake = em_multiwake.classify_event(device, ev)
     in_playback = device.speaking or device.speaker_busy > 0
     phase = "playback" if in_playback else ("thinking" if device.thinking else None)
-    if (not device.barge_in_enabled or phase is None or device.barge_detected
-            or em_multiwake.is_extra(device, ev)):  # HV-63: extras never barge
+    if not device.barge_in_enabled or phase is None or device.barge_detected:
         await device.listen_close(session, "busy")
         log.info(f"[{device.device_id}] wake during a turn declined "
                  f"({'barge-in off' if not device.barge_in_enabled else phase or 'listening'})")
         return
+    if await em_multiwake.closed_unless_allowed(device, session, wake):
+        return
     score = ev["score"]
     threshold = ev["threshold"] if ev["threshold"] is not None else device.barge_threshold
     log.info(f"[{device.device_id}] Barge-in: wake word during {phase} "
-             f"(device, score={score:.3f}) — cancelling turn")
+             f"(device, score={score:.3f}"
+             + ("" if wake.primary else f", model={wake.model} personal={wake.personal}")
+             + (") — checking who spoke" if wake.personal else ") — cancelling turn"))
     em_dbwriter.submit(db.log_device, device.device_id, "info", "device",
                   f"Barge-in during {phase} (score={score:.3f})")
     device.barge_detected = True
     device.barge_decided.clear()
+    # HV-80's early ring, once the reply is cut. While thinking the spinner
+    # stays: a reject must leave the running turn looking as it was.
+    lit = in_playback and wake.personal and em_multiwake.ring_early()
+    row = em_multiwake.PersonalWakeRow(device, ev, wake, "early" if lit else "late")
     if in_playback:
         # Before the claim, whose hold would put reply audio in the session.
         # Marked first: the reply can end inside the hold and the turn record
         # `ok` before abort_ha_run runs.
         esphome.note_barged(device.device_id)
         await device.send_control({"type": "speaker_flush"})
+    if lit:
+        await leds_listening(device)
+    # Only a personal phrase is checked: the house word's barge never was.
+    verify = _begin_private_check(device, ev, wake) if wake.personal else None
     serves = esphome.can_serve_turn(device.device_id)
     won_by = device.device_id
-    if serves and device.wake_arb_ms > 0 and len(em_state.devices) > 1:
-        won_by = await _claim_wake(device, _wake_heard_at(device, ev),
-                                   _device_level(ev), by="device",
-                                   over_playback=True)
+    accepted = False
+    try:
+        if serves and device.wake_arb_ms > 0 and len(em_state.devices) > 1:
+            won_by = await _claim_wake(
+                device, _wake_heard_at(device, ev), _device_level(ev), by="device",
+                over_playback=True, phrase=wake.arb_key,
+                score=None if wake.primary else em_multiwake.arb_score(wake, score, threshold))
+        accepted = await em_wakeverify.finish(verify)
+        row.note_verify(verify)
+    finally:
+        if not accepted:
+            em_wakeverify.cancel(verify)
+    if not accepted:
+        em_multiwake.arbiter(wake.arb_key).release(device.device_id)
+        await device.listen_close(session, "rejected")
+        row.write("reject", (em_wakeverify.last_decision.get(device.device_id) or {}).get("why") or "")
+        log.info(f"[{device.device_id}] Barge-in rejected by the second-stage checker — "
+                 + ("reply stays cut, no turn" if in_playback else "turn carries on"))
+        if in_playback:
+            device.barge_ceded = True
+            device.cancel_event.set()
+            esphome.abort_ha_run(device.device_id)
+        else:
+            device.barge_detected = False
+        device.barge_decided.set()
+        return
+    if not in_playback and (device.speaking or device.speaker_busy > 0):
+        # The reply started while the claim or the check was being answered.
+        in_playback = True
+        esphome.note_barged(device.device_id)
+        await device.send_control({"type": "speaker_flush"})
+    if ev["floor"] is not None:
+        device.noise_floor = float(ev["floor"])
     verdict = em_barge.cede(
         serves=serves, won_by=won_by,
         device_id=device.device_id, score=score,
     )
     device.barge_ceded = verdict.ceded
     if device.barge_ceded:
+        em_wakeverify.cancel(verify)  # its accept is not this Echo's to use
         await device.listen_close(session, "ceded")
+        row.write("ceded" if serves else "no_ha", "" if serves else "no HA connection")
         log.info(f"[{device.device_id}] Barge-in ceded to "
                  f"{won_by if serves else 'nothing — no HA'} — stopping playback, "
                  f"not taking the turn")
@@ -3661,13 +3718,16 @@ async def _private_barge(device: Device, ev: dict) -> None:
         # The interrupting turn reads this session. Opened in the router now,
         # so frames already held are delivered ahead of the live ones.
         await device.listen_ack(session)
+        row.note_ack()
+        trim = em_multiwake.arm_tail_trim(device, session, wake)  # HV-80 A1
         device.listen_session = session
         for chunk in device.listen_router.open(session, asyncio.get_event_loop().time()):
             _put_voice_frame(device, chunk)
-    if ev["floor"] is not None:
-        device.noise_floor = float(ev["floor"])
-    device.last_wake = em_multiwake.wake_record(
-        em_multiwake.classify_event(device, ev), score, threshold, device.noise_floor)
+        row.note_trim(trim)
+        row.write("accept", "barge-in")
+    # The model and phrase that fired: trigger_voice_turn pops this for the
+    # interrupting turn, which is how it reaches the right persona.
+    device.last_wake = em_multiwake.wake_record(wake, score, threshold, device.noise_floor)
     if verdict.no_ha:
         # Same stand-down as the stream barge watcher (#417) and the same two
         # reasons: no trace at all leaves an outage invisible, and the cue

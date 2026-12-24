@@ -128,10 +128,10 @@ type ClassifierStats struct {
 // Crossing is one wake word crossing, as the scorer reports it.
 //
 // At is when the crossing frame was CAPTURED; Threshold is the bar actually
-// cleared (the barge bar for a primary crossing during playback). Model is the
+// cleared (the barge bar during playback). Model is the
 // classifier stem that won the frame; Primary is true for owwModel's own
 // classifier. Personal marks an extra the controller listed as a personal
-// phrase: the device draws no ring for it and never lets it barge in.
+// phrase: the device draws no ring for it.
 type Crossing struct {
 	Score     float32
 	Threshold float32
@@ -142,8 +142,8 @@ type Crossing struct {
 }
 
 // Extra is a classifier scored beside the primary on the same embeddings
-// (owwExtraModels, HV-63). Threshold is its own bar, never lowered during
-// playback: barge-in is the primary's alone.
+// (owwExtraModels, HV-63). Threshold is its own bar; during playback the
+// barge bar applies to it as it does to the primary (HV-389).
 type Extra struct {
 	Model     string
 	Threshold float32
@@ -216,10 +216,12 @@ type Scorer struct {
 	primaryModel string
 	// extras are scored on every ready frame after the primary, from the
 	// same embedding window. Fixed at construction; only their thresholds
-	// change (extraThr, under mu). Nil when owwExtraModels is empty, and
+	// change (extraThr, under mu). extraAbove is each one's prevAbove, reset
+	// with it. Nil when owwExtraModels is empty, and
 	// then every path below is the single-classifier one, unchanged.
-	extras   []Extra
-	extraThr []float32
+	extras     []Extra
+	extraThr   []float32
+	extraAbove []bool
 	// tallies[0] is the primary, tallies[i+1] extras[i]. Under mu.
 	tallies []classTally
 	featUs  uint64
@@ -401,6 +403,7 @@ func NewMultiScorer(inf wakeword.Inferer, threshold float32, primary string,
 		s.extras = append(s.extras, e)
 		s.extraThr = append(s.extraThr, e.Threshold)
 	}
+	s.extraAbove = make([]bool, len(s.extras))
 	s.tallies = make([]classTally, 1+len(s.extras))
 	go s.run()
 	return s
@@ -452,13 +455,23 @@ func (s *Scorer) SetBargeThreshold(t float32, active func() bool) {
 	s.mu.Unlock()
 }
 
-// effectiveThreshold picks the bar currently in force. Caller holds mu.
-func (s *Scorer) effectiveThresholdLocked() float32 {
-	if s.bargeThreshold > 0 && s.speakerActive != nil && s.speakerActive() &&
-		s.bargeThreshold < s.threshold {
+// bargeBarLocked is the barge bar if it is in force now, else 0. Asked once
+// per frame, so every classifier is scored under the same answer. Caller
+// holds mu.
+func (s *Scorer) bargeBarLocked() float32 {
+	if s.bargeThreshold > 0 && s.speakerActive != nil && s.speakerActive() {
 		return s.bargeThreshold
 	}
-	return s.threshold
+	return 0
+}
+
+// lowered is a classifier's bar given bargeBarLocked's answer. The barge bar
+// only ever lowers a bar, never raises one; low says that it did.
+func lowered(own, bargeBar float32) (bar float32, low bool) {
+	if bargeBar > 0 && bargeBar < own {
+		return bargeBar, true
+	}
+	return own, false
 }
 
 // Push queues one chunk of 16kHz mono PCM. It never blocks and never fails:
@@ -635,8 +648,8 @@ func (s *Scorer) run() {
 		s.mu.Lock()
 		reset := s.resetReq
 		s.resetReq = false
-		threshold := s.effectiveThresholdLocked()
-		lowBar := threshold < s.threshold
+		bargeBar := s.bargeBarLocked()
+		threshold, lowBar := lowered(s.threshold, bargeBar)
 		s.stats.Threshold = threshold
 		s.mu.Unlock()
 
@@ -645,6 +658,7 @@ func (s *Scorer) run() {
 			s.mu.Lock()
 			s.ready = false
 			s.prevAbove = false
+			clear(s.extraAbove)
 			s.hist, s.trace = nil, nil
 			s.mu.Unlock()
 		}
@@ -719,30 +733,39 @@ func (s *Scorer) run() {
 		// A crossing at the barge bar is dated from the first of its two
 		// frames (docs/listening.md). Dated from the second, the session
 		// started a frame late and lost "st" of "stop" (VVV, 2026-10-23).
+		prevAt := s.prevAt
 		at := q.at
 		if crossed && lowBar {
-			at = s.prevAt
+			at = prevAt
 		}
 		s.prevAbove, s.prevAt = above, q.at
 
-		// Every classifier that cleared its own bar on THIS frame is a
-		// candidate; one wins (pickWinner). Extras score against their own
-		// bar on one frame, at any time: the barge bar and its two-frame
-		// rule are the primary's alone. The refractory is shared, so one
-		// utterance is one wake whichever head heard it.
+		// Every classifier that cleared its bar on THIS frame is a candidate;
+		// one wins (pickWinner). An extra follows the primary's rule exactly,
+		// per head: its own bar on one frame, or over playback the barge bar
+		// on two, dated from the first (HV-389). The refractory is shared, so
+		// one utterance is one wake whichever head heard it.
 		var cands []candidate
 		if crossed {
 			cands = append(cands, candidate{idx: 0, score: score, threshold: threshold, at: at})
 		}
 		for i := range s.extras {
 			if xErr[i] != nil {
+				s.extraAbove[i] = false
 				s.tallyClass(i+1, 0, xUs[i], xErr[i])
 				continue
 			}
 			s.tallyClass(i+1, xScores[i], xUs[i], nil)
-			if bar := s.extraThr[i]; !refractory && bar > 0 && xScores[i] >= bar {
-				cands = append(cands, candidate{idx: i + 1, score: xScores[i], threshold: bar, at: q.at})
+			bar, low := lowered(s.extraThr[i], bargeBar)
+			xAbove := bar > 0 && xScores[i] >= bar
+			if xAbove && (!low || s.extraAbove[i]) && !refractory {
+				xAt := q.at
+				if low {
+					xAt = prevAt
+				}
+				cands = append(cands, candidate{idx: i + 1, score: xScores[i], threshold: bar, at: xAt})
 			}
+			s.extraAbove[i] = xAbove
 		}
 		win, fired := pickWinner(cands)
 		if fired {

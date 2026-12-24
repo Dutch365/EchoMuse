@@ -322,20 +322,7 @@ def test_hey_leo_in_one_room_and_a_personal_phrase_in_another_both_answer(env, m
     assert {c["phrase"] for c in state["claims"]} == {"", "hey princess mermaid"}
 
 
-# ── Never a barge, never without a session ───────────────────────────────────
-
-def test_a_personal_wake_during_a_turn_is_declined_not_a_barge(env):
-    timeline, state = env
-    d = _device(timeline)
-    d.barge_in_enabled = True
-    d.thinking = True
-
-    async def go():
-        await em_controller._private_barge(d, _ev(model="hey_princess_mermaid"))
-    asyncio.run(go())
-    assert _kinds(timeline) == ["listen_close:busy"]
-    assert d.barge_detected is False
-
+# ── Hey Leo's barge, and never without a session (HV-389 has the extras') ─────
 
 def test_hey_leo_during_a_turn_still_barges(env):
     timeline, state = env

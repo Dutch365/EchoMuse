@@ -14,7 +14,8 @@ that check rejects, silently: no listen_ack, no wake sound, no turn. The Echo
 draws no ring for it at the crossing; since HV-80 the controller lights one
 as soon as the wake arrives, as the Echo does for Hey Leo, and a reject clears
 it (`personal_ring_early` false: the ring comes after the check, as in HV-63).
-It never barges in over a reply.
+It barges in as Hey Leo does (HV-389): the reply is cut at the crossing, and
+the check decides whether a turn follows.
 
 This module holds what the rest of the controller asks about a wake:
 
@@ -214,20 +215,17 @@ def classify_event(device, ev: Mapping) -> Wake:
                     getattr(device, "oww_model", "") or "", ev.get("model"))
 
 
-def is_extra(device, ev: Mapping) -> bool:
-    """A wake from an extra classifier. Extras never barge in (the Echo
-    drops them over a reply; this catches one during the thinking phase)."""
-    return not classify_event(device, ev).primary
-
-
 def arb_score(wake: Wake, score, threshold) -> float | None:
     """The score a contest compares: the primary's as it always was, an
-    extra's relative to its own bar (score / threshold)."""
+    extra's relative to its own bar (score / threshold). Its configured bar
+    first: `threshold` is the one it cleared, which is the lower barge-in bar
+    on an Echo that is playing, and dividing by that would outrank an idle
+    Echo that heard the person better."""
     if score is None:
         return None
     if wake.primary:
         return float(score)
-    bar = threshold if threshold else wake.threshold
+    bar = wake.threshold or threshold
     if not bar:
         return float(score)
     return float(score) / float(bar)

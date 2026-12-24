@@ -220,6 +220,9 @@ The Echo scores against:
   above it (`em_barge.decide`'s rule), because a single frame at a bar ten
   times below the wake threshold fired on the assistant's own voice.
 
+The same rule holds for every classifier in `owwExtraModels`, each from its own
+threshold and counting its own two frames (HV-389).
+
 With barge-in off, a wake heard while a reply plays is still reported and the
 controller declines it (`listen_close`), so the rule lives in one place.
 
@@ -282,10 +285,19 @@ checker does. A cede or a no-HA stand-down clears it the same way. An accepted
 one is acked, and then looks and sounds like any wake. With
 `personal_ring_early` off the ring comes only after the accept (HV-63).
 
-A personal phrase never barges in. Heard while a reply is still in the
-classifier's window, the Echo reports it only as a shadow crossing; heard
-during a turn's thinking phase, the controller declines it. Barge-in is the
-house wake word's alone. A personal phrase without a session (an Echo
+Every wake word barges in (HV-389). The Echo cuts its reply at the crossing
+whichever word it was. An extra that is not `personal` then runs as the house
+word's barge does. A personal phrase is checked first, as any personal wake is:
+
+- **Accepted**, the interrupting turn starts, carrying the model and phrase that
+  fired, so Home Assistant receives that phrase as `wake_word_phrase`.
+- **Rejected over a reply**, the reply stays cut and nothing else happens: no
+  `listen_ack`, so no wake sound, and no turn. A TV or the wrong person saying
+  a personal phrase can therefore end a reply, but cannot start anything.
+- **Rejected while the turn is thinking**, nothing had been cut, so the running
+  turn carries on. Its spinner is left alone until the check accepts.
+
+A personal phrase without a session (an Echo
 streaming to the controller) is ignored: those phrases are scored only on the
 Echo.
 

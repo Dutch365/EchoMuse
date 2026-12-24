@@ -520,6 +520,9 @@ push and every connect.
   private Echo sends the controller nothing to decide over. **Such a crossing
   is dated from the FIRST of the two frames**; dated from the second, the
   barge session started a frame late and "stop" reached HA as "Nope".
+  Since 2026-12-23 (HV-389) `owwExtraModels` follow the same rule, two frames
+  per head. Before that an extra kept its own bar on ONE frame during playback,
+  which was safe only while it could not cut a reply.
 
 - **The Echo cuts its own reply at a barge crossing** (`listen.CutReplyOnBarge`,
   #1014), instead of waiting a round trip for the controller's `speaker_flush`
