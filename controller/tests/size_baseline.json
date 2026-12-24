@@ -1,14 +1,14 @@
 {
  "files": {
-  "em_controller.py": 6453,
+  "em_controller.py": 6518,
   "em_db.py": 3460,
-  "em_esphome.py": 3811
+  "em_esphome.py": 3815
  },
  "functions": {
   "em_controller.Device.__init__": 394,
   "em_controller._barge_watcher": 293,
   "em_controller._run_post_turn_playback": 172,
-  "em_controller._run_voice_locked": 434,
+  "em_controller._run_voice_locked": 439,
   "em_controller._stream_listen": 680,
   "em_controller.handle_control": 599,
   "em_controller.handle_data": 195,

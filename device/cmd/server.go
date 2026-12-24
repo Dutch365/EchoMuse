@@ -1560,13 +1560,13 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 		log.Printf("[shadow] wake %.3f suppressed — wake word off", score)
 		return
 	}
-	// HV-63: barge-in is the primary's alone, and a personal phrase lights
-	// nothing until the controller has checked who spoke (listen.ExtraWake).
+	// Any wake word may barge in; a personal phrase lights nothing here, as
+	// the controller checks who spoke first (listen.ExtraWake).
 	isWake, ringNow := listen.ExtraWake(c.Primary, c.Personal,
 		spk != nil && spk.VoiceAudible(wakeword.ScoreSpan))
 	if !isWake {
 		cc.SendOwwShadowCross(score, ageMs, shadowModel)
-		log.Printf("[shadow] %s %.3f over a reply — extras never barge in", c.Model, score)
+		log.Printf("[shadow] %s %.3f is not a wake here — reported only", c.Model, score)
 		return
 	}
 	var session uint32
@@ -1613,6 +1613,8 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	// Cut only a reply still to be heard: queued, arriving or playing out.
 	// barge stays true for ScoreSpan after the reply ends (the model's window
 	// still holds it), and a cut there flushed a silent speaker.
+	// Whatever word it was, and whether or not it rang above: a personal
+	// phrase cuts the reply now and is checked after (HV-389).
 	if listen.CutReplyOnBarge(spk, barge && replyStillHeard(spk), config.Get().Snapshot().BargeInEnabled) {
 		log.Printf("[listen] barge %.3f over the reply — cut here", score)
 	}

@@ -164,29 +164,240 @@ func TestPickWinnerPrefersRatioAndKeepsOrderOnTie(t *testing.T) {
 	}
 }
 
-// Barge-in is the primary's alone: while the barge bar is in force an extra
-// is still scored only against its own bar, on a single frame — never the
-// lower barge bar.
-func TestAnExtraNeverUsesTheBargeBar(t *testing.T) {
+// Over playback an extra follows the primary's rule (HV-389): the barge bar,
+// two consecutive frames, dated from the first.
+func TestAnExtraUsesTheBargeBarOverPlayback(t *testing.T) {
 	inf := &fakeInferer{score: 0.01}
 	head := &fakeHead{score: 0.01}
 	cb, got := collect()
 	s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
-		{Model: "hey_princess_mermaid", Threshold: 0.65, Personal: true, Cls: head}}, cb)
+		{Model: "hey_grok", Threshold: 0.65, Personal: true, Cls: head}}, cb)
 	defer s.Close()
-	s.SetBargeThreshold(0.1, func() bool { return true })
+	s.SetBargeThreshold(0.25, func() bool { return true })
 	pushAll(t, s, 20)
-	// Above the barge bar, well below its own: nothing.
-	head.set(0.3)
-	pushAll(t, s, 3)
-	if n := len(got()); n != 0 {
-		t.Fatalf("an extra crossed at the barge bar: %+v", got())
+
+	// Isolated frames, one of them over its own bar too: the reply's own
+	// voice does this, and one frame must not cut it.
+	for _, v := range []float32{0.3, 0.01, 0.9, 0.01} {
+		head.set(v)
+		pushAll(t, s, 1)
 	}
-	head.set(0.7)
+	if n := len(got()); n != 0 {
+		t.Fatalf("an extra crossed on isolated frames: %+v", got())
+	}
+
+	head.set(0.3) // over the barge bar, well below its own
+	first := time.Now().Add(-500 * time.Millisecond)
+	b := make([]byte, wakeword.ChunkSamples*2)
+	s.PushBytesAt(b, first)
+	s.PushBytesAt(b, first.Add(80*time.Millisecond))
+	waitFor(t, "the extra at the barge bar", func() bool { return len(got()) == 1 })
+	if c := got()[0]; c.Model != "hey_grok" || c.Threshold != 0.25 || !c.Personal || !c.At.Equal(first) {
+		t.Fatalf("crossing %+v, want hey_grok at 0.25 dated from the first frame", c)
+	}
+}
+
+// Quiet, an extra keeps its own bar on one frame, and the barge bar never
+// raises a bar already below it.
+func TestTheBargeBarOnlyLowersAnExtrasBar(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		playing bool
+		barge   float32
+		score   float32
+		want    int
+	}{
+		{"quiet, below its own bar", false, 0.25, 0.4, 0},
+		{"quiet, over its own bar", false, 0.25, 0.7, 1},
+		{"playing, barge bar above its own", true, 0.9, 0.7, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			head := &fakeHead{score: 0.01}
+			cb, got := collect()
+			s := NewMultiScorer(&fakeInferer{score: 0.01}, 0.95, "hey_leo", []Extra{
+				{Model: "x", Threshold: 0.65, Cls: head}}, cb)
+			defer s.Close()
+			s.SetBargeThreshold(tc.barge, func() bool { return tc.playing })
+			pushAll(t, s, 20)
+			head.set(tc.score)
+			pushAll(t, s, 1)
+			head.set(0.01)
+			pushAll(t, s, 2)
+			if n := len(got()); n != tc.want {
+				t.Fatalf("%d crossings, want %d", n, tc.want)
+			}
+		})
+	}
+}
+
+// The two frames must come from the SAME head, and must not span a failed
+// frame or a Reset.
+func TestTheTwoFrameRuleIsPerHead(t *testing.T) {
+	a, b := &fakeHead{score: 0.01}, &fakeHead{score: 0.01}
+	cb, got := collect()
+	s := NewMultiScorer(&fakeInferer{score: 0.01}, 0.5, "hey_leo", []Extra{
+		{Model: "a", Threshold: 0.65, Cls: a}, {Model: "b", Threshold: 0.65, Cls: b}}, cb)
+	defer s.Close()
+	s.SetBargeThreshold(0.25, func() bool { return true })
+	pushAll(t, s, 20)
+	a.set(0.3)
 	pushAll(t, s, 1)
-	waitFor(t, "the extra at its own bar", func() bool { return len(got()) == 1 })
-	if c := got()[0]; c.Threshold != 0.65 || c.Primary {
+	a.set(0.01)
+	b.set(0.3)
+	pushAll(t, s, 1)
+	b.mu.Lock()
+	b.fail = true
+	b.mu.Unlock()
+	pushAll(t, s, 1)
+	b.mu.Lock()
+	b.fail = false
+	b.mu.Unlock()
+	pushAll(t, s, 1)
+	s.Reset()
+	pushAll(t, s, 16)
+	if n := len(got()); n != 0 {
+		t.Fatalf("crossed without two consecutive frames of one head: %+v", got())
+	}
+	pushAll(t, s, 1)
+	waitFor(t, "b's second frame", func() bool { return len(got()) == 1 })
+	if c := got()[0]; c.Model != "b" {
 		t.Fatalf("crossing %+v", c)
+	}
+}
+
+// A word one frame ahead at the barge bar must not take the crossing, and with
+// it the refractory, from a stronger one still on its first frame, whichever of
+// them is the primary and however low that first frame scored. The hold is one
+// frame at most, and a word alone is not held at all.
+func TestAWeakWordNeverSwallowsAStrongerBarge(t *testing.T) {
+	type step struct{ leo, grok, mermaid float32 }
+	const q = 0.01
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		model string
+		score float32
+		// firesOn is the step that raises the crossing, datedFrom the step
+		// whose capture time it carries.
+		firesOn, datedFrom int
+	}{
+		{"primary confirms and wins", []step{{q, .27, q}, {.95, .27, q}, {.95, q, q}}, "hey_leo", .95, 2, 1},
+		{"primary confirms, extra still up", []step{{q, .27, q}, {.95, .27, q}, {.95, .27, q}}, "hey_leo", .95, 2, 1},
+		{"primary does not confirm", []step{{q, .27, q}, {.95, .27, q}, {q, q, q}}, "hey_grok", .27, 2, 0},
+		{"primary rises from below the extra", []step{{q, .27, q}, {.26, .27, q}, {.95, .27, q}}, "hey_leo", .95, 2, 1},
+		{"primary rises past a higher extra", []step{{q, .35, q}, {.30, .35, q}, {.95, .35, q}}, "hey_leo", .95, 2, 1},
+		{"strong extra, weak rising primary", []step{{q, .95, q}, {.26, .95, q}, {.28, .95, q}}, "hey_grok", .95, 2, 0},
+		{"weak extra, rising extra", []step{{q, .27, q}, {q, .27, .26}, {q, .27, .95}}, "mermaid", .95, 2, 1},
+		{"weak extra, rising earlier extra", []step{{q, q, .27}, {q, .26, .27}, {q, .95, .27}}, "hey_grok", .95, 2, 1},
+		{"weak primary, rising extra", []step{{.27, q, q}, {.27, .26, q}, {.27, .95, q}}, "hey_grok", .95, 2, 1},
+		{"held primary wins a tie", []step{{.27, q, q}, {.27, .27, q}, {q, .27, q}}, "hey_leo", .27, 2, 0},
+		{"confirming primary wins a tie", []step{{q, .27, q}, {.27, .27, q}, {.27, .27, q}}, "hey_leo", .27, 2, 1},
+		{"held word still rising", []step{{.26, q, q}, {.30, .26, q}, {.95, .50, q}}, "hey_leo", .95, 2, 0},
+		// Both confirmed on step 1; the one behind there overtakes, and is
+		// still dated from its own first frame.
+		{"runner-up overtakes during the hold", []step{{.26, .30, q}, {.28, .32, .26}, {.95, .32, q}}, "hey_leo", .95, 2, 0},
+		{"solo extra", []step{{q, .27, q}, {q, .27, q}, {q, .27, q}}, "hey_grok", .27, 1, 0},
+		{"solo primary", []step{{.27, q, q}, {.27, q, q}, {.27, q, q}}, "hey_leo", .27, 1, 0},
+		{"both confirm on one frame", []step{{.95, .27, q}, {.95, .27, q}, {.95, .27, q}}, "hey_leo", .95, 1, 0},
+		// A third word starting on the deciding frame does not extend the hold.
+		{"no chain, newcomer fades", []step{{q, .27, q}, {.26, .27, q}, {q, .27, .95}, {q, .27, .95}}, "hey_grok", .27, 2, 0},
+		{"no chain, newcomer confirms", []step{{q, .27, q}, {.26, .27, q}, {.40, .27, .95}, {.40, .27, .95}}, "hey_leo", .40, 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inf := &fakeInferer{score: q}
+			grok, mermaid := &fakeHead{score: q}, &fakeHead{score: q}
+			cb, got := collect()
+			s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
+				{Model: "hey_grok", Threshold: 0.65, Personal: true, Cls: grok},
+				{Model: "mermaid", Threshold: 0.65, Personal: true, Cls: mermaid}}, cb)
+			defer s.Close()
+			s.SetBargeThreshold(0.25, func() bool { return true })
+			pushAll(t, s, 20)
+
+			start := time.Now().Add(-500 * time.Millisecond)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * 80 * time.Millisecond) }
+			push := func(i int, st step) {
+				inf.set(st.leo, 0)
+				grok.set(st.grok)
+				mermaid.set(st.mermaid)
+				before := s.processed()
+				s.PushBytesAt(make([]byte, wakeword.ChunkSamples*2), at(i))
+				waitFor(t, "a frame to be scored", func() bool { return s.processed() > before })
+			}
+			for i, st := range tc.steps {
+				push(i, st)
+				// The scorer decides under the lock that counted the frame, so
+				// this is exact, where the callback may still be in flight.
+				want := uint64(0)
+				if i >= tc.firesOn {
+					want = 1
+				}
+				if n := s.peek().Crossings; n != want {
+					t.Fatalf("%d crossings after step %d, want %d", n, i, want)
+				}
+			}
+			// One utterance is one wake, and nothing is left held.
+			push(len(tc.steps), step{q, q, q})
+			push(len(tc.steps)+1, step{q, q, q})
+			if n := len(got()); n != 1 {
+				t.Fatalf("%d crossings, want 1: %+v", n, got())
+			}
+			if c := got()[0]; c.Model != tc.model || c.Score != tc.score || !c.At.Equal(at(tc.datedFrom)) {
+				t.Fatalf("crossing %+v, want %s at %v dated from frame %d", c, tc.model, tc.score, tc.datedFrom)
+			}
+		})
+	}
+}
+
+// A frame that fails to score drops what was held for it.
+func TestAScorerErrorDropsAHeldCrossing(t *testing.T) {
+	inf := &fakeInferer{score: 0.01}
+	head := &fakeHead{score: 0.01}
+	cb, got := collect()
+	s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
+		{Model: "hey_grok", Threshold: 0.65, Cls: head}}, cb)
+	defer s.Close()
+	s.SetBargeThreshold(0.25, func() bool { return true })
+	pushAll(t, s, 20)
+	head.set(0.27)
+	pushAll(t, s, 1)
+	inf.set(0.95, 0)
+	pushAll(t, s, 1)
+	fail := func(v bool) { inf.mu.Lock(); inf.failEmbed = v; inf.mu.Unlock() }
+	fail(true)
+	pushAll(t, s, 1)
+	if st := s.peek(); st.Errors != 1 {
+		t.Fatalf("%d errors, want 1", st.Errors)
+	}
+	fail(false)
+	inf.set(0.01, 0)
+	head.set(0.01)
+	pushAll(t, s, 20)
+	if n := len(got()); n != 0 {
+		t.Fatalf("a stale crossing survived the error: %+v", got())
+	}
+}
+
+// A Reset between the two frames drops a crossing that was held.
+func TestAResetDropsAHeldCrossing(t *testing.T) {
+	inf := &fakeInferer{score: 0.01}
+	head := &fakeHead{score: 0.01}
+	cb, got := collect()
+	s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
+		{Model: "hey_grok", Threshold: 0.65, Cls: head}}, cb)
+	defer s.Close()
+	s.SetBargeThreshold(0.25, func() bool { return true })
+	pushAll(t, s, 20)
+	head.set(0.27)
+	pushAll(t, s, 1)
+	inf.set(0.95, 0)
+	pushAll(t, s, 1)
+	s.Reset()
+	inf.set(0.01, 0)
+	head.set(0.01)
+	pushAll(t, s, 20)
+	if n := len(got()); n != 0 {
+		t.Fatalf("a stale crossing survived the reset: %+v", got())
 	}
 }
 
