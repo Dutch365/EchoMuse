@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -172,6 +173,7 @@ type candidate struct {
 	score     float32
 	threshold float32
 	at        time.Time
+	low       bool // threshold is the barge bar, reached on two frames
 }
 
 // pickWinner chooses between classifiers that crossed on the SAME frame: the
@@ -189,6 +191,27 @@ func pickWinner(cands []candidate) (candidate, bool) {
 		}
 	}
 	return best, true
+}
+
+// mergeHeld adds last frame's held candidates to this frame's. A classifier in
+// both keeps the capture time of its own first frame and the better of its two
+// scores, so a held word that is still rising is judged on what it reached.
+// The result is in classifier order, for pickWinner's tie rule.
+func mergeHeld(held, cands []candidate) []candidate {
+	out := slices.Clone(held)
+	for _, c := range cands {
+		i := slices.IndexFunc(out, func(h candidate) bool { return h.idx == c.idx })
+		if i < 0 {
+			out = append(out, c)
+			continue
+		}
+		c.at = out[i].at
+		if ratio(c) > ratio(out[i]) {
+			out[i] = c
+		}
+	}
+	slices.SortFunc(out, func(a, b candidate) int { return a.idx - b.idx })
+	return out
 }
 
 func ratio(c candidate) float64 {
@@ -222,9 +245,10 @@ type Scorer struct {
 	extras     []Extra
 	extraThr   []float32
 	extraAbove []bool
-	// held is an extra's crossing at the barge bar, kept back one frame while
-	// a stronger primary waits for its second (see run). Scorer goroutine only.
-	held *candidate
+	// held is the last frame's crossings at the barge bar, kept back one frame
+	// while another classifier waited for its second (see run). Scorer
+	// goroutine only.
+	held []candidate
 	// tallies[0] is the primary, tallies[i+1] extras[i]. Under mu.
 	tallies []classTally
 	featUs  uint64
@@ -742,6 +766,9 @@ func (s *Scorer) run() {
 		if crossed && lowBar {
 			at = prevAt
 		}
+		// rising: some classifier, primary or extra, is over the barge bar on
+		// its first frame, so it cannot be a candidate until the next one.
+		rising := above && lowBar && !s.prevAbove
 		s.prevAbove, s.prevAt = above, q.at
 
 		// Every classifier that cleared its bar on THIS frame is a candidate;
@@ -751,7 +778,7 @@ func (s *Scorer) run() {
 		// one utterance is one wake whichever head heard it.
 		var cands []candidate
 		if crossed {
-			cands = append(cands, candidate{idx: 0, score: score, threshold: threshold, at: at})
+			cands = append(cands, candidate{idx: 0, score: score, threshold: threshold, at: at, low: lowBar})
 		}
 		for i := range s.extras {
 			if xErr[i] != nil {
@@ -767,26 +794,26 @@ func (s *Scorer) run() {
 				if low {
 					xAt = prevAt
 				}
-				cands = append(cands, candidate{idx: i + 1, score: xScores[i], threshold: bar, at: xAt})
+				cands = append(cands, candidate{idx: i + 1, score: xScores[i], threshold: bar, at: xAt, low: low})
 			}
+			rising = rising || (xAbove && low && !s.extraAbove[i])
 			s.extraAbove[i] = xAbove
 		}
+		// The two frames are counted per head, so a weak word one frame ahead
+		// would fire and its refractory would swallow a far stronger one on
+		// its first frame. First-frame scores cannot settle it: a real word
+		// may still be rising through the bar (0.26, then 0.95). So a crossing
+		// at the barge bar is held for one frame whenever any other classifier
+		// is on its first, whichever of them is the primary, and the higher
+		// ratio then wins. Held once, it is decided on the next scored frame
+		// whatever else has started by then, so holds never chain. With
+		// nothing else rising there is no hold.
+		wasHeld := len(s.held) > 0
+		cands = mergeHeld(s.held, cands)
+		s.held = nil
 		win, fired := pickWinner(cands)
-		// The two frames are counted per head, so a weak extra that cleared the
-		// low barge bar one frame earlier would fire, and its refractory would
-		// swallow a primary far above it on its first frame. Such an extra is
-		// kept back for exactly one frame: the primary wins if it confirms,
-		// otherwise the extra fires as it was, dated from its own first frame.
-		if s.held != nil {
-			if crossed {
-				win = cands[0]
-			} else {
-				win = *s.held
-			}
-			fired, s.held = true, nil
-		} else if first := (candidate{score: score, threshold: threshold}); fired && win.idx > 0 &&
-			win.threshold == bargeBar && above && !crossed && ratio(first) > ratio(win) {
-			s.held, fired = &win, false
+		if fired && win.low && rising && !wasHeld {
+			s.held, fired = cands, false
 		}
 		if fired {
 			s.stats.Crossings++
@@ -838,8 +865,11 @@ func (s *Scorer) tallyClass(i int, score float32, us uint32, err error) {
 
 func usSince(t time.Time) uint32 { return uint32(time.Since(t).Microseconds()) }
 
+// recordErr counts a frame that could not be scored. Crossings held for that
+// frame are dropped: the comparison they waited for never happened.
 func (s *Scorer) recordErr(err error) {
 	s.mu.Lock()
+	s.held = nil
 	s.stats.Frames++
 	s.stats.Errors++
 	s.stats.LastErr = err.Error()

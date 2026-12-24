@@ -221,10 +221,11 @@ The Echo scores against:
   times below the wake threshold fired on the assistant's own voice.
 
 The same rule holds for every classifier in `owwExtraModels`, each from its own
-threshold and counting its own two frames (HV-389). If an extra reaches its
-second frame while the wake word is on its first with a higher score, the extra
-is kept back one frame: the wake word wins if it confirms, otherwise the extra
-fires, dated from its own first frame.
+threshold and counting its own two frames (HV-389). If any classifier reaches
+its second frame while another, wake word or extra, is on its first, the
+crossing is held for one frame. The higher score relative to its bar then wins,
+a tie going to the wake word, dated from the winner's own first frame. A
+crossing is never held twice, and one with nothing else rising is not held.
 
 With barge-in off, a wake heard while a reply plays is still reported and the
 controller declines it (`listen_close`), so the rule lives in one place.

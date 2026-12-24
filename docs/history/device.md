@@ -524,9 +524,16 @@ push and every connect.
   per head. Before that an extra kept its own bar on ONE frame during playback,
   which was safe only while it could not cut a reply. Found in review the same
   day: an extra at 0.27 one frame ahead fired and its refractory swallowed a
-  Hey Leo at 0.95 on its first frame, so such an extra is kept back one frame
-  (`Scorer.held`). A lone extra is not delayed. An extra whose two frames are
-  both done before the primary rises at all still takes the crossing.
+  Hey Leo at 0.95 on its first frame. Holding the extra only when the
+  primary's first frame already beat it was not enough: a Hey Leo rising
+  .26, .95 against .27 was still swallowed, and a held .95 extra lost to any
+  primary that confirmed. So the hold is symmetric (`Scorer.held`): a crossing
+  at the barge bar waits one frame whenever any other classifier is on its
+  first, whatever that scored, then the higher ratio wins, primary on a tie. A
+  held word competes on the better of its two scores and keeps its own first
+  frame's date. Never held twice, so holds cannot chain; a word with nothing
+  else rising is not delayed. A word whose two frames are both done before
+  another rises at all still takes the crossing.
 
 - **The Echo cuts its own reply at a barge crossing** (`listen.CutReplyOnBarge`,
   #1014), instead of waiting a round trip for the controller's `speaker_flush`
