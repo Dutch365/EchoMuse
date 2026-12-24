@@ -2791,6 +2791,7 @@ async def _run_voice_locked(device: Device, trigger_label: str = "unknown",
     try:
         async with device.voice_lock:
             if is_wakeword and _ringing_devices():
+                device.last_wake = None  # no turn pops it here; the next would inherit it
                 await _dismiss_by_speech(device)
                 return
             log.info(f"[{device.device_id}] Voice turn starting (esphome mode){em_wakeverify.bind_turn(device, is_wakeword)}")
@@ -3024,6 +3025,10 @@ async def _run_voice_locked(device: Device, trigger_label: str = "unknown",
                     await cleanup_esphome()
                     log.info(f"[{device.device_id}] Voice turn complete (esphome mode)")
 
+                # Again: the no-reply tone in cleanup is playback, so a barge
+                # can arrive after the wait above. Nothing may await between
+                # this and the reads of barge_detected below.
+                await _await_barge_decision(device)
                 if device.barge_detected and device.barge_ceded:
                     # Another Echo won the interrupting utterance, or there is
                     # no pipeline behind this one. Playback has already been

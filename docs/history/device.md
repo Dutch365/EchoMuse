@@ -522,7 +522,11 @@ push and every connect.
   barge session started a frame late and "stop" reached HA as "Nope".
   Since 2026-12-23 (HV-389) `owwExtraModels` follow the same rule, two frames
   per head. Before that an extra kept its own bar on ONE frame during playback,
-  which was safe only while it could not cut a reply.
+  which was safe only while it could not cut a reply. Found in review the same
+  day: an extra at 0.27 one frame ahead fired and its refractory swallowed a
+  Hey Leo at 0.95 on its first frame, so such an extra is kept back one frame
+  (`Scorer.held`). A lone extra is not delayed. An extra whose two frames are
+  both done before the primary rises at all still takes the crossing.
 
 - **The Echo cuts its own reply at a barge crossing** (`listen.CutReplyOnBarge`,
   #1014), instead of waiting a round trip for the controller's `speaker_flush`

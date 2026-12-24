@@ -3325,10 +3325,12 @@ async def trigger_voice_turn(
     # configured, because a model is always configured; what varies is whether
     # it fired. Covers "wakeword(0.522)" and the on-device "wakeword-dev(…)".
     # A barge-in by a personal phrase names it too (HV-389), or its turn would
-    # go to the house persona; one by the house word still sends "".
+    # go to the house persona; one by the house word still sends "". No other
+    # trigger may read it: a button turn is nobody's phrase.
     wake_word_phrase = (  # the phrase that FIRED (HV-63), else the advertised one
         em_multiwake.ha_phrase(wake_info, satellite.oww_model_info.name)
-        if trigger_label.startswith("wakeword") else em_multiwake.ha_phrase(wake_info, "")
+        if trigger_label.startswith("wakeword")
+        else em_multiwake.ha_phrase(wake_info, "") if trigger_label == "barge-in" else ""
     )
 
     if not await em_arbiter.guard_ha_start(device, wake_word_phrase, em_multiwake.contested_arbiter(wake_word_phrase)):

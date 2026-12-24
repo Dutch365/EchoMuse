@@ -222,6 +222,9 @@ type Scorer struct {
 	extras     []Extra
 	extraThr   []float32
 	extraAbove []bool
+	// held is an extra's crossing at the barge bar, kept back one frame while
+	// a stronger primary waits for its second (see run). Scorer goroutine only.
+	held *candidate
 	// tallies[0] is the primary, tallies[i+1] extras[i]. Under mu.
 	tallies []classTally
 	featUs  uint64
@@ -659,6 +662,7 @@ func (s *Scorer) run() {
 			s.ready = false
 			s.prevAbove = false
 			clear(s.extraAbove)
+			s.held = nil
 			s.hist, s.trace = nil, nil
 			s.mu.Unlock()
 		}
@@ -768,6 +772,22 @@ func (s *Scorer) run() {
 			s.extraAbove[i] = xAbove
 		}
 		win, fired := pickWinner(cands)
+		// The two frames are counted per head, so a weak extra that cleared the
+		// low barge bar one frame earlier would fire, and its refractory would
+		// swallow a primary far above it on its first frame. Such an extra is
+		// kept back for exactly one frame: the primary wins if it confirms,
+		// otherwise the extra fires as it was, dated from its own first frame.
+		if s.held != nil {
+			if crossed {
+				win = cands[0]
+			} else {
+				win = *s.held
+			}
+			fired, s.held = true, nil
+		} else if first := (candidate{score: score, threshold: threshold}); fired && win.idx > 0 &&
+			win.threshold == bargeBar && above && !crossed && ratio(first) > ratio(win) {
+			s.held, fired = &win, false
+		}
 		if fired {
 			s.stats.Crossings++
 			s.tallies[win.idx].crossings++

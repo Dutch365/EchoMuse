@@ -255,3 +255,135 @@ def test_the_interrupting_turn_reaches_the_right_persona(
         # always sent none, and still does.
         assert seen[1][2] == ("hey princess mermaid" if model else "")
     assert not d.barge_detected and not d.barge_ceded, "nothing left for the next turn"
+
+
+# ── A barge that arrives while the turn is being cleaned up ──────────────────
+
+def _satellite(monkeypatch, on_turn):
+    """The real trigger_voice_turn over a fake satellite; `on_turn(n, device)`
+    is the nth turn's body. Returns what each turn was told."""
+    seen = []
+
+    async def nothing(*a, **k):
+        return None
+
+    class Satellite:
+        oww_model_info = SimpleNamespace(name="Hey Leo")
+        _continue_conversation = False
+
+        async def run_esphome_voice_turn(self, *, device, trace, wake_word_phrase, **kw):
+            seen.append((trace.trigger.split("(")[0], wake_word_phrase))
+            await on_turn(len(seen), device)
+
+    satellite = Satellite()
+    monkeypatch.setattr(em_controller.esphome, "get_server",
+                        lambda _id: SimpleNamespace(get_satellite=lambda: satellite))
+    monkeypatch.setattr(em_controller.em_player, "interrupt", nothing)
+    monkeypatch.setattr(em_controller.em_player, "resume_interrupted", nothing)
+    monkeypatch.setattr(em_controller, "_push_device_state", nothing)
+    return seen
+
+
+@pytest.mark.parametrize("verdict,accepted", [(ACCEPT, True), (REJECT, False)])
+@pytest.mark.parametrize("during", ["mic_stop", "no-reply tone"])
+def test_a_barge_during_turn_end_cleanup_waits_for_the_check(
+        barge, monkeypatch, verdict, accepted, during):
+    d, state = barge.d, {}
+
+    async def post(url, payload, timeout_s):
+        # Far longer than what is left of the cleanup.
+        await asyncio.sleep(0.1)
+        barge.timeline.append(("verify", "accept" if accepted else "reject"))
+        return 200, verdict
+    monkeypatch.setattr(em_wakeverify, "post_json", post)
+
+    async def interrupted(*a, **k):
+        """Playback under way as the turn ends; the barge cuts it."""
+        if "task" in state:
+            return
+        d.speaking = True
+        state["task"] = asyncio.create_task(em_controller._private_barge(
+            d, _ev(model="hey_princess_mermaid", score=0.9, threshold=0.25)))
+        await asyncio.sleep(0.01)
+        assert d.barge_detected and not d.barge_decided.is_set()
+        d.speaking = False
+
+    if during == "mic_stop":
+        monkeypatch.setattr(d, "mic_stop", interrupted)
+    else:
+        monkeypatch.setattr(em_controller.em_noreply, "play", interrupted)
+
+    async def on_turn(n, device):
+        if n == 2:
+            barge.timeline.append((d.device_id, {"type": "turn"}))
+            state["second"] = (d.listen_session, d.cancel_event.is_set())
+    seen = _satellite(monkeypatch, on_turn)
+
+    async def go():
+        await REAL_TURN(d, trigger_label="button")
+        assert state["task"].done(), "the loop ended ahead of the decision"
+        await state["task"]
+    asyncio.run(asyncio.wait_for(go(), 10))
+
+    kinds = barge.kinds()
+    if accepted:
+        assert seen == [("button", ""), ("barge-in", "hey princess mermaid")]
+        assert kinds.index("verify:accept") < kinds.index("listen_ack:") < kinds.index("turn")
+        assert state["second"] == (7, False), "its own session, and nothing cancelling it"
+    else:
+        assert seen == [("button", "")]
+        assert "listen_ack:" not in kinds and "listen_close:rejected" in kinds
+    # Nothing left for the next turn.
+    assert d.listen_session is None and d.last_wake is None
+    assert not (d.barge_detected or d.barge_ceded or d.cancel_event.is_set())
+
+
+# ── The phrase belongs to the turn it started ────────────────────────────────
+
+STALE = {"model": "hey_princess_mermaid", "score": 0.9, "threshold": 0.65,
+         "noise_floor": 0.0, "phrase": "hey princess mermaid", "personal": True}
+
+
+def test_a_phrase_that_stopped_a_timer_is_not_sent_by_the_next_button_press(
+        barge, monkeypatch):
+    d, ringing = barge.d, [barge.d]
+    monkeypatch.setattr(em_controller, "_run_voice_locked", REAL_TURN)
+    monkeypatch.setattr(em_controller, "_ringing_devices", lambda: list(ringing))
+    monkeypatch.setattr(em_controller.em_speechgate, "new_turn", lambda: None)
+
+    async def dismiss(_id):
+        ringing.clear()
+    monkeypatch.setattr(em_controller.esphome, "dismiss_timer_alarm", dismiss)
+
+    async def on_turn(n, device):
+        return None
+    seen = _satellite(monkeypatch, on_turn)
+
+    async def go():
+        await em_controller._private_wake_turn(d, _ev(model="hey_princess_mermaid"))
+        assert seen == [] and ringing == [], "the wake stopped the timer, and ran no turn"
+        assert d.last_wake is None
+        await REAL_TURN(d, trigger_label="button")
+    asyncio.run(asyncio.wait_for(go(), 10))
+    assert seen == [("button", "")]
+
+
+@pytest.mark.parametrize("trigger,phrase", [
+    ("button", ""), ("continuation", ""), (em_controller.esphome.CONVERSATION_TRIGGER, ""),
+    ("barge-in", "hey princess mermaid"), ("wakeword-dev(0.900)", "hey princess mermaid"),
+])
+def test_only_a_wake_or_a_barge_names_the_phrase(barge, monkeypatch, trigger, phrase):
+    """Whatever is left in last_wake, by any path."""
+    async def on_turn(n, device):
+        return None
+    seen = _satellite(monkeypatch, on_turn)
+
+    async def nothing(*a, **k):
+        return None
+
+    async def go():
+        barge.d.last_wake = dict(STALE)
+        await em_controller.esphome.trigger_voice_turn(
+            device=barge.d, on_thinking=nothing, post_turn_play=nothing, trigger_label=trigger)
+    asyncio.run(go())
+    assert [p for _, p in seen] == [phrase]

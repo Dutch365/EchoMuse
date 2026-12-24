@@ -676,6 +676,12 @@ after; not while a voice turn or a ringing timer owns the ring
   claim went to the house arbiter, and `trigger_voice_turn` sent a phrase only
   for a `wakeword…` trigger, so a "barge-in" turn would have reached the house
   persona. Hey Leo's barge is unchanged: unchecked, and still sends "".
+  Found in review the same day: the no-reply tone plays inside turn-end cleanup,
+  after the loop had waited for a barge's decision, so a barge over the tone
+  started its turn before the check answered; the loop now waits again after
+  cleanup. And a phrase that only stopped a timer stayed in `last_wake`, so the
+  next button press sent it; the dismissal clears it, and only `wakeword…` and
+  `barge-in` triggers read it.
 
 ### HA entities beyond the voice satellite
 

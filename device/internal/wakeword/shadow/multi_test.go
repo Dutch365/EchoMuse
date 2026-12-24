@@ -265,6 +265,94 @@ func TestTheTwoFrameRuleIsPerHead(t *testing.T) {
 	}
 }
 
+// A weak extra one frame ahead at the barge bar must not take the crossing,
+// and with it the refractory, from a primary far above it. It is kept back one
+// frame at most, and a lone extra not at all.
+func TestAWeakExtraNeverSwallowsThePrimarysBarge(t *testing.T) {
+	type step struct{ primary, extra float32 }
+	for _, tc := range []struct {
+		name  string
+		steps []step
+		model string
+		score float32
+		// firesOn is the step that raises the crossing, datedFrom the step
+		// whose capture time it carries.
+		firesOn, datedFrom int
+	}{
+		{"primary confirms and wins", []step{{0.01, 0.27}, {0.95, 0.27}, {0.95, 0.01}}, "hey_leo", 0.95, 2, 1},
+		{"primary confirms, extra still up", []step{{0.01, 0.27}, {0.95, 0.27}, {0.95, 0.27}}, "hey_leo", 0.95, 2, 1},
+		{"primary does not confirm", []step{{0.01, 0.27}, {0.95, 0.27}, {0.01, 0.01}}, "hey_grok", 0.27, 2, 0},
+		{"solo extra", []step{{0.01, 0.27}, {0.01, 0.27}, {0.01, 0.27}}, "hey_grok", 0.27, 1, 0},
+		{"extra stronger than the primary", []step{{0.01, 0.95}, {0.3, 0.95}, {0.3, 0.95}}, "hey_grok", 0.95, 1, 0},
+		{"both confirm on one frame", []step{{0.95, 0.27}, {0.95, 0.27}, {0.95, 0.27}}, "hey_leo", 0.95, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inf := &fakeInferer{score: 0.01}
+			head := &fakeHead{score: 0.01}
+			cb, got := collect()
+			s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
+				{Model: "hey_grok", Threshold: 0.65, Personal: true, Cls: head}}, cb)
+			defer s.Close()
+			s.SetBargeThreshold(0.25, func() bool { return true })
+			pushAll(t, s, 20)
+
+			start := time.Now().Add(-500 * time.Millisecond)
+			at := func(i int) time.Time { return start.Add(time.Duration(i) * 80 * time.Millisecond) }
+			push := func(i int) {
+				before := s.processed()
+				s.PushBytesAt(make([]byte, wakeword.ChunkSamples*2), at(i))
+				waitFor(t, "a frame to be scored", func() bool { return s.processed() > before })
+			}
+			for i, st := range tc.steps {
+				inf.set(st.primary, 0)
+				head.set(st.extra)
+				push(i)
+				if i == tc.firesOn {
+					waitFor(t, "the crossing", func() bool { return len(got()) == 1 })
+				}
+			}
+			// One more frame, so a callback still in flight has landed: one
+			// utterance is one wake, and nothing is left kept back.
+			inf.set(0.01, 0)
+			head.set(0.01)
+			push(len(tc.steps))
+			push(len(tc.steps) + 1)
+			if n := len(got()); n != 1 {
+				t.Fatalf("%d crossings, want 1: %+v", n, got())
+			}
+			if c := got()[0]; c.Model != tc.model || c.Score != tc.score || !c.At.Equal(at(tc.datedFrom)) {
+				t.Fatalf("crossing %+v, want %s at %v dated from frame %d", c, tc.model, tc.score, tc.datedFrom)
+			}
+			if st := s.Drain(); st.Crossings != 1 {
+				t.Fatalf("stats count %d crossings, want 1", st.Crossings)
+			}
+		})
+	}
+}
+
+// A Reset between the two frames drops an extra that was kept back.
+func TestAResetDropsAnExtraKeptBack(t *testing.T) {
+	inf := &fakeInferer{score: 0.01}
+	head := &fakeHead{score: 0.01}
+	cb, got := collect()
+	s := NewMultiScorer(inf, 0.5, "hey_leo", []Extra{
+		{Model: "hey_grok", Threshold: 0.65, Cls: head}}, cb)
+	defer s.Close()
+	s.SetBargeThreshold(0.25, func() bool { return true })
+	pushAll(t, s, 20)
+	head.set(0.27)
+	pushAll(t, s, 1)
+	inf.set(0.95, 0)
+	pushAll(t, s, 1)
+	s.Reset()
+	inf.set(0.01, 0)
+	head.set(0.01)
+	pushAll(t, s, 20)
+	if n := len(got()); n != 0 {
+		t.Fatalf("a stale crossing survived the reset: %+v", got())
+	}
+}
+
 // Every head sees the SAME embedding window the primary scored.
 func TestExtrasReadThePrimarysWindow(t *testing.T) {
 	inf := &fakeInferer{score: 0.1}
