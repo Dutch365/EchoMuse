@@ -15,9 +15,11 @@ import _sources
 import em_api
 import em_ingressauth
 import em_internal_install as gate
+import em_listen
 import em_offlinering
 import em_routes_internal
 import em_scenes
+import em_shadow
 import em_state
 import em_timerring
 import em_timers
@@ -44,6 +46,11 @@ class Dot:
         self.listening = self.thinking = self.speaking = False
         self.barge_detected = self.muted = False
         self.last_turn_outcome = None
+        self.pending_wake = em_shadow.PendingWake()
+        self.listen_wakes = asyncio.Queue(maxsize=8)
+        self.listen_router = em_listen.SessionRouter()
+        self.private_listening = self.wake_word_enabled = True
+        self.oww_model = "hey_leo_v6"
         self.led_scene = em_scenes.resolve({})
         self.sent = []
         em_state.devices[device_id] = self
@@ -289,6 +296,16 @@ def _countdown(dot):
     return lambda: em_timerring.cancel(dot.device_id)
 
 
+def _pending_wake(dot):
+    assert dot.pending_wake.offer(0.9, 0.5, 40)
+    return dot.pending_wake.take
+
+
+def _listen_wake(dot):
+    dot.listen_wakes.put_nowait({"session": 7})
+    return dot.listen_wakes.get_nowait
+
+
 def _foreign(anim):
     """A ring with no Device flag behind it."""
     def apply(dot):
@@ -308,6 +325,8 @@ BUSY = {
     "wake_before_the_lock": _paused,
     "private_wake": _task("private_turn_task"),
     "alarm": _task("timer_alarm_task"),
+    "pending_wake": _pending_wake,
+    "queued_listen_wake": _listen_wake,
     "countdown": _countdown,
     "listening_ring_without_a_flag": _foreign({"pattern": "solid", "colors": [[0, 180, 0]], "ttlSec": 30}),
     "ring_without_a_ttl": _foreign({"pattern": "spin", "colors": [[1, 2, 3]]}),
@@ -571,3 +590,227 @@ def test_hub_cancel_leaves_a_ringing_alarm_alone():
         undo()
         return sent
     assert asyncio.run(main()) == []
+
+
+# ── A wake crossing one of our sends ─────────────────────────────────────────
+
+LISTENING = em_scenes.resolve({})["listening_anim"]
+
+
+def _wake(**kw):
+    return {"type": "oww_wake", "score": 0.9, "threshold": 0.5, "ageMs": 40,
+            "session": 7, **kw}
+
+
+@pytest.mark.parametrize("last", ["orange", "normal", "expiry", "timer_cancel"])
+def test_a_wake_that_crossed_our_send_gets_its_listening_ring_back(last):
+    async def main():
+        dot = Dot()
+        await offline()
+        if last == "normal":
+            await normal()
+        elif last == "expiry":
+            em_offlinering._deadline = em_offlinering._now() - 1
+            await asyncio.sleep(0.1)
+        elif last == "timer_cancel":
+            em_offlinering._deadline = None
+            await _hub_cancel(dot)
+        assert orange(dot.sent[-1]) if last == "orange" else dot.sent[-1] == OFF
+        undo = _listen_wake(dot)
+        await em_offlinering.wake_arrived(dot, _wake())
+        undo()                      # the listener took it; arbitration is next
+        n = len(dot.sent)
+        await offline()             # none of these may touch it now
+        await normal()
+        await asyncio.sleep(0.1)
+        return dot.sent[n - 1], dot.sent[n:]
+    assert asyncio.run(main()) == (LISTENING, [])
+
+
+def test_orange_painted_long_ago_is_still_replaced_by_listening():
+    async def main():
+        dot = Dot()
+        await offline()
+        _age(dot, 60)
+        await em_offlinering.wake_arrived(dot, _wake())
+        return dot.sent[-1]
+    assert asyncio.run(main()) == LISTENING
+
+
+def _age(dot, seconds):
+    """Move everything recorded about the Dot's ring into the past."""
+    anim, sent = dot.ring_spec
+    dot.ring_spec = (anim, sent - seconds)
+    dot.offline_ring_sent -= seconds
+
+
+NO_REPAINT = {
+    "muted": (_set(muted=True), {}),
+    "over_playback": (lambda d: None, {"barge": True}),
+    "barge": (_set(barge_detected=True), {}),
+    "in_a_turn": (_lock, {}),
+    "speaking": (_set(speaking=True), {}),
+    "no_led_anim": (_set(led_anim_capable=False), {}),
+    "wake_word_off": (lambda d: setattr(d, "wake_word_enabled", False), {}),
+    "extra_wake_word": (lambda d: None, {"model": "hey_princess_mermaid"}),
+    "too_old": (lambda d: None, {"ageMs": 4500}),
+    "closed_session": (lambda d: d.listen_router._remember_closed(7), {}),
+    "another_ring_since": (_foreign(em_timers.TIMER_ANIM), {}),
+    "no_listening_anim": (lambda d: setattr(d, "led_scene", {}), {}),
+}
+
+
+@pytest.mark.parametrize("why", NO_REPAINT)
+def test_wakes_that_get_no_repaint(why):
+    apply, extra = NO_REPAINT[why]
+
+    async def main():
+        dot = Dot()
+        await offline()
+        await normal()
+        n = len(dot.sent)
+        apply(dot)
+        await em_offlinering.wake_arrived(dot, _wake(**extra))
+        return dot.sent[n:]
+    assert asyncio.run(main()) == []
+
+
+def test_without_a_recent_offline_send_a_wake_sends_nothing():
+    """An ordinary wake, and an off from an ordinary turn end, add no message."""
+    async def main():
+        leds_off, _ = _controller_leds()
+        fresh, ended, old = Dot("A"), Dot("B"), Dot("C")
+        await leds_off(ended)
+        await em_offlinering._send_one(old, OFF)
+        old.offline_ring_sent = em_offlinering._now() - em_offlinering.WAKE_RACE_S - 1
+        for dot in (fresh, ended, old):
+            await em_offlinering.wake_arrived(dot, _wake())
+        return fresh.sent, ended.sent, old.sent
+    assert asyncio.run(main()) == ([], [OFF], [OFF])
+
+
+def test_a_malformed_age_does_not_lose_the_repaint():
+    async def main():
+        dot = Dot()
+        await offline()
+        await em_offlinering.wake_arrived(dot, _wake(ageMs="x"))
+        return dot.sent[-1]
+    assert asyncio.run(main()) == LISTENING
+
+
+@pytest.mark.parametrize("private", [True, False])
+def test_the_controller_repaints_before_the_listener_acts(private):
+    """The real _on_oww_wake: queued, then repainted, before arbitration."""
+    ns = {"em_offlinering": em_offlinering, "em_listen": em_listen,
+          "em_shadow": em_shadow, "em_multiwake": em_offlinering.em_multiwake,
+          "asyncio": asyncio, "Device": object,
+          "em_wakeverify": SimpleNamespace(classify=lambda *_: "stream"),
+          "_consider_on_device_wake_sample": lambda *_: None,
+          "_wake_dating": lambda _d, ev: (ev["arrived"], "test"),
+          "log": SimpleNamespace(info=lambda *_: None, warning=lambda *_: None,
+                                 debug=lambda *_: None)}
+    exec(_sources.def_source("_on_oww_wake"), ns)
+
+    async def main():
+        dot = Dot()
+        dot.listen_view = SimpleNamespace(streams=not private)
+        dot.oww_on_device = em_shadow.MODE_ON
+        dot.shadow = em_shadow.ShadowTracker()
+        await offline()
+        await ns["_on_oww_wake"](dot, _wake() if private else _wake(session=None))
+        waiting = not dot.listen_wakes.empty() if private else dot.pending_wake.peek()
+        return waiting, dot.sent[-1]
+    assert asyncio.run(main()) == (True, LISTENING)
+
+
+def test_a_wake_nobody_will_take_does_not_hold_the_ring():
+    async def main():
+        stale, left_over = Dot("A"), Dot("B")
+        stale.pending_wake.offer(0.9, 0.5, 0, at_now=em_shadow.now() - 5)
+        _listen_wake(left_over)
+        left_over.private_listening = False
+        return await offline()
+    assert asyncio.run(main())["painted"] == 2
+
+
+# ── A stalled socket ─────────────────────────────────────────────────────────
+
+def _stall(dot):
+    async def never(anim):
+        em_offlinering.note(dot, anim)
+        await asyncio.sleep(3600)
+    dot.send_led_anim = never
+
+
+def test_the_send_timeout_fits_inside_the_hubs():
+    # set_normal and the sweep can each wait one timeout; the hub waits 3s.
+    assert 0 < em_offlinering.SEND_TIMEOUT_S <= 1.0
+
+
+def test_stalled_dots_delay_nobody(monkeypatch, caplog):
+    monkeypatch.setattr(em_offlinering, "SEND_TIMEOUT_S", 0.2)
+
+    async def main():
+        bad = [Dot(f"BAD{i}") for i in range(4)]
+        good = Dot("GOOD")
+        for dot in bad:
+            _stall(dot)
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        request = asyncio.ensure_future(offline())
+        await asyncio.sleep(0.05)
+        early = list(good.sent)
+        up = await request
+        down = await normal()
+        return early, up, down, good.sent, loop.time() - t0
+    early, up, down, sent, took = asyncio.run(main())
+    assert len(early) == 1 and orange(early[0]), "sent while the others stall"
+    assert (up["painted"], down["cleared"]) == (1, 1)
+    assert sent[-1] == OFF
+    assert took < 0.7, "one timeout per call, not one per Dot"
+    assert "BAD0" in caplog.text and "TimeoutError" in caplog.text
+
+
+def test_a_stalled_dot_does_not_hold_the_sweep(monkeypatch):
+    monkeypatch.setattr(em_offlinering, "SEND_TIMEOUT_S", 0.05)
+
+    async def main():
+        bad, late = Dot("BAD"), Dot("LATE")
+        _stall(bad)
+        late.listening = True
+        await offline()
+        late.listening = False
+        await asyncio.sleep(0.2)
+        return late.sent
+    assert orange(asyncio.run(main())[-1])
+
+
+def test_a_stalled_repaint_does_not_hold_the_wake(monkeypatch):
+    monkeypatch.setattr(em_offlinering, "SEND_TIMEOUT_S", 0.05)
+
+    async def main():
+        dot = Dot()
+        await offline()
+        _stall(dot)
+        await asyncio.wait_for(em_offlinering.wake_arrived(dot, _wake()), 1)
+    asyncio.run(main())
+
+
+# ── A mute longer than the Dot's own TTL ─────────────────────────────────────
+
+@pytest.mark.parametrize("into_ttl, repainted", [(60, False), (182, True), (400, True)])
+def test_unmute_repaints_orange_once_the_dots_own_ring_has_run_out(into_ttl, repainted):
+    async def main():
+        dot = Dot()
+        await offline(180)
+        dot.muted = True
+        _age(dot, into_ttl)
+        await offline(180)          # refreshes go on; a muted Dot is skipped
+        await asyncio.sleep(0.1)
+        muted = len(dot.sent)
+        dot.muted = False
+        await asyncio.sleep(0.1)    # sweeps only, no hub refresh
+        return muted, dot.sent
+    muted, sent = asyncio.run(main())
+    assert muted == 1
+    assert len(sent) == (2 if repainted else 1) and orange(sent[-1])

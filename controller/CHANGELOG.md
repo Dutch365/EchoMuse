@@ -8,6 +8,7 @@ House build. Controller only; no firmware update.
 
 - **A solid orange ring while the assistant's upstream is down.** Leo hub posts `POST /api/internal/led_ring` with `{"state": "offline" | "normal", "ttl_sec": 180}`, on the same Home Assistant network and secret gates as `led_countdown`. Idle Dots turn orange, and go dark again on `normal` or when `ttl_sec` passes without a refresh.
 - The orange ring never covers or clears a voice turn, an announcement, a timer countdown, a ringing alarm or the red mute ring. It returns when those end, and on a Dot that connects during the outage.
+- If an orange or dark ring crosses a wake word on the network, the listening ring comes back as soon as the wake reaches the controller. One stalled Dot no longer delays the others or the reply to the hub, and a Dot unmuted after a long mute turns orange within about a second.
 - No setting changes. Rollback: reinstall the previous house build.
 
 ## Unreleased (upstream controller fixes, December 2026)

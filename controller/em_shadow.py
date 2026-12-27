@@ -237,9 +237,14 @@ class PendingWake:
             return None, age_s
         return wake, age_s
 
-    def peek(self) -> bool:
-        """Whether a wake is waiting. Diagnostics only — does not consume."""
-        return self._wake is not None
+    def peek(self, at_now: float | None = None) -> bool:
+        """Whether a wake is waiting that `take` would still return. Does not
+        consume: em_offlinering asks it who owns the ring, and a stale wake
+        nothing has taken yet must not hold the ring for good."""
+        if self._wake is None:
+            return False
+        at_now = at_now if at_now is not None else now()
+        return at_now - self._wake["at"] <= MAX_PENDING_WAKE_S
 
 
 def effective_mode(configured, trigger_capable: bool) -> str:

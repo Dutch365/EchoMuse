@@ -16,6 +16,12 @@ things decide that:
     arbitration, turn-end cues, the dismissal tail after an alarm. A foreign
     spec owns the ring until it is replaced or its ttlSec runs out.
 
+A Dot lights its listening ring at its own crossing, before we hear of the
+wake, so a paint or a clear can cross the wake on the wire and win on the Dot.
+`_wake_waiting` closes that from the wake's arrival, and `wake_arrived` puts
+the listening ring back. Only the transit itself is left uncovered; closing
+that needs firmware.
+
 `leds_off` asks `restore_anim` for the ring to go back to, after the timer
 countdown. What no clear covers (a cue retiring itself on the Dot, an unmute,
 a Dot that was busy when the hub called) is picked up by `_run`, which also
@@ -33,7 +39,9 @@ import logging
 import math
 import time
 
+import em_multiwake
 import em_scenes
+import em_shadow
 import em_state
 import em_tasks
 import em_timerring
@@ -50,6 +58,13 @@ OFFLINE_COLOR = [int(c * 0.6) for c in em_scenes.LINK_ORANGE]
 # The Dot's own dead-man outlasts ours, so the controller normally clears.
 DEVICE_TTL_MARGIN_S = 5
 SWEEP_S = 1.0
+# One stalled socket must not hold the sweep, or the hub's request past the 3s
+# it waits. The frame is already in the socket's buffer when this fires, so it
+# still arrives in order and `note` stays right.
+SEND_TIMEOUT_S = 1.0
+# How long after one of our sends a wake may still have crossed it: both
+# directions of a control plane whose tail reaches 2s, and some room.
+WAKE_RACE_S = 5.0
 
 OFF_ANIM = {"pattern": "off"}
 
@@ -87,11 +102,23 @@ def _is_orange(anim: dict | None) -> bool:
 def note(device, anim: dict) -> None:
     """Every led_anim spec sent to a Dot passes through here."""
     device.ring_spec = (anim, _now())
+    if _is_orange(anim):
+        _mark(device)
 
 
-def _shows_orange(device) -> bool:
+def _mark(device) -> None:
+    """This module's own send: orange from any path, or an off from here."""
+    device.offline_ring_sent = _now()
+
+
+def _shows_orange(device, spare: float = 0.0) -> bool:
+    """Orange was the last spec and has more than `spare` seconds of its own
+    ttlSec left. The Dot runs that TTL while muted too, so an unmute after it
+    comes back to a dark ring."""
     spec = getattr(device, "ring_spec", None)
-    return spec is not None and _is_orange(spec[0])
+    if spec is None or not _is_orange(spec[0]):
+        return False
+    return _now() < spec[1] + spec[0]["ttlSec"] - spare
 
 
 def _ring_in_use(device) -> bool:
@@ -121,6 +148,17 @@ def _phase(device) -> bool:
         or em_timerring.alarm_ringing(device))
 
 
+def _wake_waiting(device) -> bool:
+    """A wake the listener has not picked up yet. `pending_wake` is a slot
+    object, always truthy, so it is asked. A session wake left over when the
+    Echo stopped listening privately has no reader and claims nothing."""
+    pending = getattr(device, "pending_wake", None)
+    wakes = getattr(device, "listen_wakes", None)
+    return bool(
+        (pending is not None and pending.peek())
+        or (wakes is not None and not wakes.empty() and device.private_listening))
+
+
 def _turn(device) -> bool:
     """A turn or announcement holds the Dot, including between its phases and
     before it has the lock. Still true while a turn clears its own ring."""
@@ -135,7 +173,8 @@ def _turn(device) -> bool:
 
 
 def busy(device) -> bool:
-    return _phase(device) or _turn(device) or _ring_in_use(device)
+    return (_phase(device) or _turn(device) or _wake_waiting(device)
+            or _ring_in_use(device))
 
 
 # ── Painting ─────────────────────────────────────────────────────────────────
@@ -161,12 +200,63 @@ def restore_anim(device) -> dict | None:
 async def clear_ring(device) -> None:
     """Clear after a timer is cancelled, from outside any turn: back to orange
     only when no turn is running."""
-    resting = None if _turn(device) else restore_anim(device)
+    resting = None if _turn(device) or _wake_waiting(device) else restore_anim(device)
+    _mark(device)
     await device.send_led_anim(resting or _off())
 
 
 def _capable() -> list:
     return [d for d in list(em_state.devices.values()) if d.led_anim_capable]
+
+
+async def _send_one(device, spec: dict) -> None:
+    # asyncio.timeout, not wait_for: it runs the send in this same step.
+    async with asyncio.timeout(SEND_TIMEOUT_S):
+        await device.send_led_anim(spec)
+
+
+def _crossed(device) -> bool:
+    """The Dot's last spec is an orange or off of ours that a wake arriving
+    now may have crossed."""
+    if _shows_orange(device):
+        return True
+    spec = getattr(device, "ring_spec", None)
+    sent = getattr(device, "offline_ring_sent", None)
+    return (spec is not None and sent is not None and not _ring_in_use(device)
+            and _now() - sent < WAKE_RACE_S)
+
+
+def _will_be_served(device, msg: dict) -> bool:
+    """False for a wake the listener drops without clearing the ring; the
+    listening ring would then burn to its TTL."""
+    try:
+        age_s = float(msg.get("ageMs") or 0) / 1000.0
+    except (TypeError, ValueError):
+        age_s = 0.0
+    session = msg.get("session")
+    return (device.wake_word_enabled and age_s <= em_shadow.MAX_PENDING_WAKE_S
+            and not (session and device.listen_router.is_closed(int(session))))
+
+
+async def wake_arrived(device, msg: dict) -> None:
+    """An accepted oww_wake, now queued for the listener: put the listening
+    ring back if one of our sends may have replaced it. The primary's only; a
+    personal phrase lights its ring after its own checks. A barge or a wake
+    inside a turn is left to the turn."""
+    if (not device.led_anim_capable or getattr(device, "muted", False)
+            or msg.get("barge") or _phase(device) or _turn(device)
+            or not _crossed(device) or not _will_be_served(device, msg)
+            or not em_multiwake.classify_event(device, msg).primary):
+        return
+    listening = device.led_scene.get("listening_anim")
+    if not listening:
+        return
+    log.info("[%s] wake crossed an offline ring send, listening ring restored",
+             device.device_id)
+    try:
+        await _send_one(device, listening)
+    except Exception as exc:  # the wake itself must go on
+        log.warning("[%s] listening ring send failed: %r", device.device_id, exc)
 
 
 async def _send(wanted, make) -> tuple[int, int]:
@@ -176,14 +266,15 @@ async def _send(wanted, make) -> tuple[int, int]:
     async def one(device) -> bool:
         if not wanted(device):
             return False
-        await device.send_led_anim(make())
+        _mark(device)
+        await _send_one(device, make())
         return True
 
-    results = await asyncio.gather(*(one(d) for d in _capable()),
-                                   return_exceptions=True)
-    for result in results:
+    dots = _capable()
+    results = await asyncio.gather(*(one(d) for d in dots), return_exceptions=True)
+    for device, result in zip(dots, results):
         if isinstance(result, Exception):
-            log.warning("offline ring send failed: %r", result)
+            log.warning("[%s] offline ring send failed: %r", device.device_id, result)
     return sum(r is True for r in results), sum(r is False for r in results)
 
 
@@ -228,7 +319,10 @@ async def _sweep() -> bool:
     """Bring idle Dots to the ring they should show. False when nothing is
     left to watch."""
     if is_active():
-        await _send(lambda d: not _shows_orange(d) and _may_paint(d), anim)
+        # The margin: a Dot muted through the refreshes is repainted before its
+        # old ring runs out. An unmuted one never gets that close (see anim).
+        await _send(lambda d: not _shows_orange(d, DEVICE_TTL_MARGIN_S)
+                    and _may_paint(d), anim)
     else:
         await _send(lambda d: _shows_orange(d) and _may_clear(d), _off)
     # Read after the send: the hub may have called meanwhile.

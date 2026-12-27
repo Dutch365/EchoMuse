@@ -5085,6 +5085,7 @@ async def _on_oww_wake(device: Device, msg: dict) -> None:
                     f", heard {(ev['arrived'] - _heard) * 1000:.0f}ms "
                     f"before arrival ({_how})"
                 )
+                await em_offlinering.wake_arrived(device, msg)
             except asyncio.QueueFull:
                 await device.listen_close(ev["session"], "busy")
                 log.warning(f"[{device_id}] wake queue full — "
@@ -5110,6 +5111,7 @@ async def _on_oww_wake(device: Device, msg: dict) -> None:
             f"score={msg.get('score')} age={msg.get('ageMs')}ms "
             f"(device triggered)"
         )
+        await em_offlinering.wake_arrived(device, msg)
     else:
         log.warning(
             f"[{device_id}] malformed oww_wake dropped: {msg!r}"
