@@ -189,6 +189,18 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## Unreleased (HV-389, barge-in takes the turn)
+
+House build (Dutch365/home-voice-hub#603). Controller only; no firmware update.
+
+### Fixed
+
+- **Interrupting a Leo now makes it listen, not only stop talking.** Saying "Hey Leo" over a reply could cut the reply and then do nothing: with one Dot in earshot, the check that picks the nearest Dot took the interruption for the Dot's own voice, unless it scored 0.85. An interruption now counts from 0.25, the default `bargeInThreshold`.
+- A Dot's own voice still starts nothing, and another Dot that heard the person clearly still takes the turn. A Dot whose `bargeInThreshold` is set below 0.25 can still stop without listening, in the range its own voice reaches.
+- The same fix covers Dots that stream to the controller, personal phrases, and an interruption where another Dot heard only noise.
+- `EM_ECHO_SOLO_MIN_SCORE` is unchanged for ordinary wakes. The arbitration log has a new `barge_score` field, and its reason for these turns is `barge`.
+- No setting changes. Rollback: reinstall the previous house build.
+
 ## Unreleased (HV-366)
 
 House build. Controller only; no firmware update.

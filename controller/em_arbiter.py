@@ -140,6 +140,14 @@ DEFAULT_MIN_WAIT_S = 0.15
 DEFAULT_CAP_S = 0.60
 DEFAULT_ECHO_MARGIN_DB = 6.0
 DEFAULT_ECHO_SOLO_MIN = 0.85
+# HV-389: a barge-in at or above this takes the turn when no other Dot heard
+# the person cleanly. Speech over a reply scores 0.3-0.5 (em_barge), so the
+# solo bar above refused nearly every one: contest 9 (2026-12-27, 0.532)
+# stopped the reply and then listened to nobody. A Dot's own reply has scored
+# 0.184 at most. Equal to the bargeInThreshold default, so at the default
+# every barge that stops a reply also listens; only a Dot set lower can stop
+# without listening, in the range its own voice reaches.
+BARGE_TURN_MIN_SCORE = 0.25
 # A clean claim takes an echo-flagged louder Dot only at this SNR, or when
 # its level is within DEFAULT_ECHO_HANDOFF_MARGIN_DB of that Dot. 0 and a
 # very large handoff margin are the 2.26.8 handoff.
@@ -214,6 +222,10 @@ class Claim(NamedTuple):
     room: str = ""
     # This Dot's audio matched Leo's own voice. Never the winner.
     leo_self: bool = False
+    # Raw wake score of a barge-in, None for an ordinary wake. It has already
+    # passed the barge rule: over the barge-in bar on two frames of audio with
+    # this Dot's own speaker subtracted.
+    barge_score: float | None = None
 
 
 def _primary(claim: Claim, use_snr: bool) -> float:
@@ -456,9 +468,21 @@ def _handoff_ok(claim: Claim, echo: Claim, offsets: dict,
     return (snr is not None and snr >= min_snr_db) or close
 
 
+def _heard_barge(claim: Claim) -> bool:
+    """A barge-in the Dot heard over its own reply, and not the reply itself.
+
+    `_suspect` flags every claim made while playing, which is every barge-in.
+    A playback reference is only here when the level sits on it: that is echo.
+    """
+    return (claim.barge_score is not None and claim.playback_ref is None
+            and claim.barge_score >= BARGE_TURN_MIN_SCORE)
+
+
 def _echo_kept(echo: Claim, echo_solo_min_score: float,
                verify_accept) -> tuple:
     """The echo-flagged Dot answers, or the contest is dropped."""
+    if _heard_barge(echo):
+        return echo, "barge"
     if echo.score is not None and echo.score >= echo_solo_min_score:
         return echo, "echo_score"
     accepted = False
@@ -504,6 +528,11 @@ def pick_nearest(claims: list, offsets: dict | None = None,
         if (solo is not None and solo.score is not None
                 and solo.score >= echo_solo_min_score):
             return solo, "only"
+        barges = [c for c in suspects if _heard_barge(c)]
+        if barges:
+            use_snr = all(c.floor_db is not None for c in barges)
+            return max(barges, key=lambda c: (
+                _metric(c, use_snr, offsets), c.barge_score, -c.heard)), "barge"
         return None, "all_echo"
     if len(claims) == 1:
         return eligible[0], "only"
@@ -632,6 +661,7 @@ def decision_record(contest_id: int, claims: list, winner: str | None,
             "serial": claim.device_id,
             "room": claim.room,
             "score": claim.score,
+            "barge_score": claim.barge_score,
             "level": claim.level,
             "peak": claim.peak,
             "floor": claim.floor_db,
@@ -938,7 +968,7 @@ class WakeArbiter:
                       verify_accept=None,
                       log_path: str | None = None,
                       room: str = "",
-                      leo_self: bool = False,
+                      leo_self: bool = False, barge_score: float | None = None,
                       early_snr_gate: bool = True,
                       early_min_snr_db: float = DEFAULT_EARLY_MIN_SNR_DB,
                       takeover: bool = True,
@@ -968,7 +998,7 @@ class WakeArbiter:
 
         fresh = Claim(
             heard, device_id, level, gains, over_playback, score, floor_db,
-            peak, now, playback_ref, external_playing, room, leo_self)
+            peak, now, playback_ref, external_playing, room, leo_self, barge_score)
         if self._contest is not None:
             opened, entries, decided = self._contest
             if abs(heard - opened) < window_s:
