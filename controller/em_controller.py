@@ -94,6 +94,7 @@ import em_linkauth
 import em_pairing
 import em_config_types
 import em_dbwriter
+import em_offlinering
 import em_tasks
 import em_timerring
 import em_pacing
@@ -1270,6 +1271,7 @@ class Device:
         can no longer make the spinner judder, and a dead controller can't
         leave the ring lit.
         """
+        em_offlinering.note(self, anim)
         await self.send_control({"type": "led_anim", "anim": anim})
 
     async def ping(self):
@@ -1655,11 +1657,9 @@ async def leds_off(device: Device):
     if device.led_anim_capable:
         # HV-114: a running kitchen-timer countdown is the Dot's resting ring;
         # every clear (turn end, cede, announcement, reconnect) goes back to it.
-        countdown = em_timerring.restore_anim(device.device_id)
-        if countdown is not None:
-            await device.send_led_anim(countdown)
-            return
-        await device.send_led_anim({"pattern": "off"})
+        # HV-366: then the orange offline ring, during an outage.
+        await device.send_led_anim(em_timerring.restore_anim(device.device_id)
+                                   or em_offlinering.restore_anim(device) or {"pattern": "off"})
     else:
         await device.set_leds(_make_leds(0, 0, 0))
 

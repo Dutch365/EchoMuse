@@ -166,6 +166,7 @@ async def _ingress_only_middleware(request: web.Request, handler):
                     ("POST", "/api/internal/oww_extra_install"),
                     ("GET", "/api/internal/oww_models_state"),
                     ("POST", "/api/internal/led_countdown"),
+                    ("POST", "/api/internal/led_ring"),
                 )
                 and em_internal_install.peer_in_ha_net(request.remote)):
             return await handler(request)

@@ -189,6 +189,16 @@ Lighter on a small controller, and the 5 second wake stall is fixed. Pair with f
 
 @Dutch365 (#946, #967) and @forming (#720).
 
+## Unreleased (HV-366)
+
+House build. Controller only; no firmware update.
+
+### Added
+
+- **A solid orange ring while the assistant's upstream is down.** Leo hub posts `POST /api/internal/led_ring` with `{"state": "offline" | "normal", "ttl_sec": 180}`, on the same Home Assistant network and secret gates as `led_countdown`. Idle Dots turn orange, and go dark again on `normal` or when `ttl_sec` passes without a refresh.
+- The orange ring never covers or clears a voice turn, an announcement, a timer countdown, a ringing alarm or the red mute ring. It returns when those end, and on a Dot that connects during the outage.
+- No setting changes. Rollback: reinstall the previous house build.
+
 ## Unreleased (upstream controller fixes, December 2026)
 
 House build. Controller only; no firmware update. Three upstream EchoMuse fixes, plus a house guard.
