@@ -200,6 +200,17 @@ House build. Controller only; no firmware update.
 - If an orange or dark ring crosses a wake word on the network, the listening ring comes back as soon as the wake reaches the controller. One stalled Dot no longer delays the others or the reply to the hub, and a Dot unmuted after a long mute turns orange within about a second.
 - No setting changes. Rollback: reinstall the previous house build.
 
+## Unreleased (HV-389)
+
+House build (Dutch365/home-voice-hub#585). Needs a Dot firmware update as well: install this controller first, then the firmware. A Dot with the new firmware on an older controller stops talking when it hears a personal phrase, and then does nothing.
+
+### Changed
+
+- **Every wake word can now interrupt a Leo, not only Hey Leo.** Say "Hey Grok" or "Hey Princess Mermaid" over a reply and the reply stops at once; the new turn goes to the persona that was called. It works while a Leo is still thinking, too.
+- **A personal phrase still answers only its own person.** The reply stops straight away, then the voice check runs. If it rejects, the reply stays stopped and nothing else happens. While a Leo is thinking, a rejected phrase changes nothing.
+- While a Dot is playing a reply or music, extra wake words use the lower `bargeInThreshold`, two frames in a row, the same rule as Hey Leo. Quiet rooms are unchanged.
+- No setting changes. Rollback: reinstall the previous house build and firmware.
+
 ## Unreleased (upstream controller fixes, December 2026)
 
 House build. Controller only; no firmware update. Three upstream EchoMuse fixes, plus a house guard.

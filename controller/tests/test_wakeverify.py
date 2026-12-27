@@ -270,13 +270,24 @@ def test_a_private_wake_is_checked_before_the_ack():
     """
     body = _sources.def_source("em_controller._private_wake_turn")
     code = _sources.code_only(body)
-    begin = code.index("em_wakeverify.begin(")
+    begin = code.index("_begin_private_check(")
     ack = code.index("await device.listen_ack(session)")
     finish = code.index("await em_wakeverify.finish(verify)")
     assert begin < code.index("_claim_wake(")
     assert finish < ack
-    assert "device_clip=" in code
     assert code.index("em_wakeverify.cancel(verify)") > ack
+    helper = _sources.code_only(_sources.def_source("em_controller._begin_private_check"))
+    assert "em_wakeverify.begin(" in helper and "device_clip=" in helper
+
+
+def test_a_private_barge_is_checked_before_the_ack():
+    """HV-389: a personal phrase over a reply starts its turn on the same
+    terms. The flush alone comes first."""
+    code = _sources.code_only(_sources.def_source("em_controller._private_barge"))
+    order = [code.index(x) for x in (
+        "speaker_flush", "_begin_private_check(", "_claim_wake(",
+        "await em_wakeverify.finish(verify)", "await device.listen_ack(session)")]
+    assert order == sorted(order)
 
 
 def test_only_an_explicit_accept_unlocks_a_near_miss():

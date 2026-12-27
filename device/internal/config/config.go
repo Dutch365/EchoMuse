@@ -645,7 +645,7 @@ type ConfigMessage struct {
 // a classifier stem (or a custom model's path, as owwModel), its own
 // threshold, and whether it is a personal phrase. A personal phrase draws no
 // listening ring at its crossing (the controller lights it on listen_ack, after
-// the wake check) and never barges in over a reply.
+// the wake check); it barges in over a reply like any other wake word.
 type ExtraWakeModel struct {
 	Model     string  `json:"model"`
 	Threshold float64 `json:"threshold"`

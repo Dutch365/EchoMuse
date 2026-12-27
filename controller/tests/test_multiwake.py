@@ -148,6 +148,9 @@ def test_arb_score_is_raw_for_the_primary_and_relative_for_an_extra():
     assert M.arb_score(mermaid, 0.78, 0.65) == pytest.approx(1.2)
     assert M.arb_score(mermaid, 0.78, None) == pytest.approx(1.2)  # its own bar
     assert M.arb_score(mermaid, None, 0.65) is None
+    # HV-389: cleared at the barge bar on an Echo that is playing, it is still
+    # compared on its own bar, as the idle Echo beside it is.
+    assert M.arb_score(mermaid, 0.78, 0.25) == pytest.approx(1.2)
 
 
 def test_the_wake_record_names_the_model_that_fired():

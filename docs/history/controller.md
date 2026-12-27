@@ -667,6 +667,21 @@ after; not while a voice turn or a ringing timer owns the ring
   ring lights at the crossing, the sound stays on listen_ack; the check gets
   up to 500 ms after the crossing inside its budget. Hey Leo's path is pinned
   byte-for-byte (tests/test_hv80_personal_ring.py).
+- 2026-12-23 (HV-389, home-voice-hub#585): every wake word barges in. On
+  2026-12-22 the Garage Dot scored "Hey Grok" 0.9986 over a reply and only
+  reported it, by the HV-63 rule that barge-in was the primary's alone.
+  `_private_barge` had never run the wake check, so lifting the rule there also
+  meant adding it: a personal barge flushes first, then waits for its check
+  before `listen_ack`. Two more things on that path assumed the house word: the
+  claim went to the house arbiter, and `trigger_voice_turn` sent a phrase only
+  for a `wakeword…` trigger, so a "barge-in" turn would have reached the house
+  persona. Hey Leo's barge is unchanged: unchecked, and still sends "".
+  Found in review the same day: the no-reply tone plays inside turn-end cleanup,
+  after the loop had waited for a barge's decision, so a barge over the tone
+  started its turn before the check answered; the loop now waits again after
+  cleanup. And a phrase that only stopped a timer stayed in `last_wake`, so the
+  next button press sent it; the dismissal clears it, and only `wakeword…` and
+  `barge-in` triggers read it.
 
 ### HA entities beyond the voice satellite
 
