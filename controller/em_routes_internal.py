@@ -2,8 +2,8 @@
 Internal wake-word install for another Home Assistant add-on.
 
 POST /api/internal/oww_install, POST /api/internal/oww_extra_install,
-GET /api/internal/oww_models_state and POST /api/internal/led_countdown
-accept internal_install_secret. It is not an admin session and it is not
+GET /api/internal/oww_models_state, POST /api/internal/led_countdown and
+POST /api/internal/led_ring accept internal_install_secret. It is not an admin session and it is not
 ingress. The gates in `_refuse_before_body` run before the body is read.
 """
 
@@ -23,6 +23,7 @@ import em_device_config
 import em_http
 import em_internal_install as gate
 import em_multiwake
+import em_offlinering
 import em_oww_assets
 import em_oww_check
 import em_oww_models
@@ -41,6 +42,7 @@ def register(app: web.Application) -> None:
     app.router.add_post("/api/internal/oww_extra_install", _post_internal_oww_extra_install)
     app.router.add_get("/api/internal/oww_models_state", _get_internal_oww_models_state)
     app.router.add_post("/api/internal/led_countdown", _post_internal_led_countdown)
+    app.router.add_post("/api/internal/led_ring", _post_internal_led_ring)
 
 
 def _refuse_before_body(request: web.Request) -> web.Response | None:
@@ -670,7 +672,7 @@ async def _post_internal_led_countdown(request: web.Request) -> web.Response:
         was = em_timerring.cancel(device_id)
         log.info("timer ring cancel dev=%s running=%s", device_id[-8:], was)
         if not em_timerring.alarm_ringing(device):
-            await device.send_led_anim({"pattern": "off"})
+            await em_offlinering.clear_ring(device)
         return em_http.ok({"ok": True, "action": "cancel", "device_id": device_id})
 
     total = int(body.get("total_sec") or body.get("total_seconds") or 0)
@@ -698,3 +700,33 @@ async def _post_internal_led_countdown(request: web.Request) -> web.Response:
         "remaining_sec": left,
     })
 
+
+async def _post_internal_led_ring(request: web.Request) -> web.Response:
+    """
+    HV-366: Leo hub reports its upstream down or back. Same gates as
+    led_countdown; fleet-wide, so there is no device_id. The ring's rules are
+    em_offlinering's.
+
+    Body JSON: {state: offline|normal, ttl_sec?}
+    """
+    refused = _refuse_before_body(request)
+    if refused is not None:
+        return refused
+    try:
+        body = await request.json()
+    except Exception:
+        return em_http.error("bad_request", "JSON body required", 400)
+    if not isinstance(body, dict):
+        return em_http.error("bad_request", "JSON object required", 400)
+    state = body.get("state")
+    state = state.strip().lower() if isinstance(state, str) else ""
+    if state not in ("offline", "normal"):
+        return em_http.error("bad_request", "state must be offline|normal", 400)
+    raw_ttl = body.get("ttl_sec")
+    ttl = em_offlinering.clamp_ttl(
+        em_offlinering.DEFAULT_TTL_S if raw_ttl is None else raw_ttl)
+    if ttl is None:
+        return em_http.error("bad_request", "ttl_sec must be a positive number", 400)
+    counts = await (em_offlinering.set_offline(ttl) if state == "offline"
+                    else em_offlinering.set_normal())
+    return em_http.ok({"ok": True, "state": state, "ttl_sec": ttl, **counts})

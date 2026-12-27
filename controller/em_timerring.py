@@ -218,7 +218,8 @@ async def clear_ha(device) -> None:
     cancel(device.device_id)
     if not device.led_anim_capable:
         return
-    await device.send_led_anim({"pattern": "off"})
+    import em_offlinering  # it imports this module
+    await em_offlinering.clear_ring(device)
 
 
 def reset() -> None:
