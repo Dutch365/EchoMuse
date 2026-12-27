@@ -1989,7 +1989,7 @@ async def _barge_watcher(device: Device, playback_started: asyncio.Event):
                         # delay; its smoothed RTT would count it twice.
                         won_by = await _claim_wake(
                             device, fired_heard, levels.measure(device.mic_gain_db),
-                            over_playback=True)
+                            over_playback=True, barge_score=score)
                     verdict = em_barge.cede(
                         serves=serves, won_by=won_by,
                         device_id=device.device_id, score=score,
@@ -1998,7 +1998,7 @@ async def _barge_watcher(device: Device, playback_started: asyncio.Event):
                     if device.barge_ceded:
                         log.info(
                             f"[{device.device_id}] Barge-in ceded to "
-                            f"{won_by if serves else 'nothing — no HA'} "
+                            f"{(won_by or 'nobody') if serves else 'nothing — no HA'} "
                             f"(score={score:.3f}) — stopping playback, not "
                             f"taking the turn"
                         )
@@ -3374,7 +3374,7 @@ async def _claim_wake(device: "Device", heard_at: float | None,
                       level: tuple[float, float] | None = None,
                       by: str = "controller",
                       over_playback: bool = False,
-                      score: float | None = None, phrase: str = "") -> str:
+                      score: float | None = None, phrase: str = "", barge_score: float | None = None) -> str:
     """Claim the utterance for `device`. Loudness still picks; see em_arbiter.
     `phrase` "" is the house word; a personal phrase contests only its own
     (em_multiwake.arbiter), never cooling or cooled by the house word's."""
@@ -3411,7 +3411,7 @@ async def _claim_wake(device: "Device", heard_at: float | None,
             verify_accept=em_wakeverify.accepted,
             log_path=nearest["log_path"],
             room=getattr(device, "label", "") or "",
-            leo_self=em_arbiter.leo_self_of(device.device_id),
+            leo_self=em_arbiter.leo_self_of(device.device_id), barge_score=barge_score,
             **em_arbiter.contest_switches(nearest),
         )
         em_reliability.note_claim(device, device.device_id if phrase else won_by,
@@ -3679,7 +3679,7 @@ async def _private_barge(device: Device, ev: dict) -> None:
         if serves and device.wake_arb_ms > 0 and len(em_state.devices) > 1:
             won_by = await _claim_wake(
                 device, _wake_heard_at(device, ev), _device_level(ev), by="device",
-                over_playback=True, phrase=wake.arb_key,
+                over_playback=True, phrase=wake.arb_key, barge_score=score,
                 score=None if wake.primary else em_multiwake.arb_score(wake, score, threshold))
         accepted = await em_wakeverify.finish(verify)
         row.note_verify(verify)
@@ -3717,7 +3717,7 @@ async def _private_barge(device: Device, ev: dict) -> None:
         await device.listen_close(session, "ceded")
         row.write("ceded" if serves else "no_ha", "" if serves else "no HA connection")
         log.info(f"[{device.device_id}] Barge-in ceded to "
-                 f"{won_by if serves else 'nothing — no HA'} — stopping playback, "
+                 f"{(won_by or 'nobody') if serves else 'nothing — no HA'} — stopping playback, "
                  f"not taking the turn")
     else:
         # The interrupting turn reads this session. Opened in the router now,
