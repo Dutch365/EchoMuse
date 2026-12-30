@@ -70,7 +70,7 @@ class _Session:
 
     def run(self, _outs, feeds):
         x = feeds["input"]
-        assert x.shape == (1, sg.CHUNK)
+        assert x.shape in ((1, sg.CHUNK), (1, sg.QUIET_CHUNK))
         self.calls.append(float(feeds["h"][0, 0, 0]))
         h = feeds["h"] + 1.0     # state must be carried from call to call
         return [np.array([[float(np.abs(x).mean())]]), h, feeds["c"]]

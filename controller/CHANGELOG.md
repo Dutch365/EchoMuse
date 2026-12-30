@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased (HV-474, speech gate trial)
+
+House build (Dutch365/home-voice-hub#651). Controller only; no firmware update. Upstream EchoMuse #1445 and #1448, for chosen Dots only.
+
+### Added
+
+- **`speech_gate_fixes_devices`, an add-on option naming the Dots that try two speech gate fixes.** Device ids or whole labels, separated by commas. Empty, the default, is no Dot: updating changes nothing until a Dot is listed, and a Dot that is not listed keeps the old behaviour and log lines.
+- On a listed Dot, whispers are heard better when the Dot itself was silent. During music, a reply, or the two seconds after one, it listens as before.
+- On a listed Dot, the end of the wake word no longer starts a turn by itself, by the near-miss rule either. A command said in one breath with the wake word is still sent whole. Personal phrases, which already have the wake word cut off, are not affected by this part.
+- A listed Dot's `Speech gate` log lines end with `[trial scoring=... gain=... tail_skip=... near_miss=...]`.
+- Rollback: empty the option and restart the add-on.
+
 ## Unreleased (HV-389, barge-in takes the turn)
 
 House build (Dutch365/home-voice-hub#603). Controller only; no firmware update.
