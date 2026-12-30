@@ -136,6 +136,11 @@ options:
   # uses speechGateThreshold. A wake the second-stage checker accepts,
   # whose best score reaches 0.25 and stays under this, is sent anyway.
   speech_gate_threshold: 0.5
+  # HV-474 trial: the Dots that get upstream's two speech gate fixes
+  # (whispers when the Dot was silent; the wake word's own tail no longer
+  # starts a turn). Device ids or whole labels, comma-separated. Ids are
+  # safer: a label can be renamed or shared. Empty is no Dot.
+  speech_gate_fixes_devices: ""
   # Off: the 250ms stall warning is unchanged, and no stack is dumped.
   # On: a stall over 1s dumps the blocking stack and names the turn or
   # upload that was running.
@@ -275,6 +280,7 @@ schema:
   trail_cutoff_ms: "int(200,3000)"
   listen_confidence: "float(0,1)"
   speech_gate_threshold: "float(0.2,0.8)"
+  speech_gate_fixes_devices: "str?"
   loop_watchdog: "bool"
   arbitration_early_ms: "int(0,250)"
   arbitration_mode: "list(legacy|shadow|nearest)"

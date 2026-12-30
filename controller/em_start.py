@@ -56,6 +56,7 @@ OPTION_ENV_VARS = {
     "trail_cutoff_ms": "EM_TRAIL_CUTOFF_MS",
     "listen_confidence": "EM_LISTEN_CONFIDENCE",
     "speech_gate_threshold": "EM_SPEECH_GATE_THRESHOLD",
+    "speech_gate_fixes_devices": "EM_SPEECH_GATE_FIXES_DEVICES",
     "loop_watchdog": "EM_LOOP_WATCHDOG",
     "arbitration_early_ms": "EM_ARBITRATION_EARLY_MS",
     "arbitration_mode": "EM_ARBITRATION_MODE",

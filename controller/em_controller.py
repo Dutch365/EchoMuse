@@ -531,6 +531,7 @@ class Device:
 
         # Transient state — read by em_device_view.merge_device()
         self.speaking  = False
+        self.spoke_at: float | None = None   # monotonic, when speaking last cleared
         self.muted     = False
         # HA's wake word picker (#286); seeded from the DB at connect.
         self.wake_word_enabled = True
@@ -852,6 +853,17 @@ class Device:
             or self.speaking
             or em_player.is_playing(self.device_id)
         )
+
+    def speech_scoring(self) -> str:
+        """How the speech gate scores a trial Dot's turn starting now
+        (em_speechgate, HV-474). A turn has already ducked or paused our own
+        music, so its state is read as Home Assistant sees it; Sendspin's
+        comes from the Echo."""
+        playing = (self.speaking or self.speaker_busy > 0
+                   or em_player.reported_state(self.device_id) == em_player.PLAYING
+                   or (self.sendspin or {}).get("state") == "playing")
+        since = None if self.spoke_at is None else time.monotonic() - self.spoke_at
+        return em_speechgate.scoring_for(playing=playing, since_spoke_s=since)
 
     # ── Playback completion ──────────────────────────────────────────
     #
@@ -1355,6 +1367,8 @@ class Device:
         # Monotonic start of this True. The 30s watchdog reads it; a second
         # True does not refresh it, because that return is above.
         self.speaking_since = time.monotonic() if value else None
+        if not value:
+            self.spoke_at = time.monotonic()
         # Loop clock when speaking last cleared. playback_still_counts
         # ignores a barge flag once this is older than playback_tail_s.
         self.playback_idle_at = None if value else asyncio.get_event_loop().time()

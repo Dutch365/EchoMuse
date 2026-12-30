@@ -132,6 +132,14 @@ configuration:
       wake check accepts the wake and the best score reaches 0.25 but
       stays under this, the held audio is sent anyway. An empty
       transcript then ends quietly.
+  speech_gate_fixes_devices:
+    name: Speech gate fixes (trial Dots)
+    description: >-
+      Dots that try two speech gate fixes: whispers are heard when the Dot
+      was silent, and the end of the wake word no longer starts a turn on
+      its own. Device ids or whole labels, separated by commas, for example
+      G090XXXXXXXXXXXX. An id is safer than a label, which can be renamed.
+      Empty means no Dot, and every Dot not listed is unchanged.
   loop_watchdog:
     name: Event-loop stall watchdog
     description: >-
