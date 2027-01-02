@@ -199,8 +199,10 @@ options:
   # Nearest mode only. Another Dot's claim arriving within this many
   # milliseconds of the contest opening, or of the turn being granted, is
   # the same "Hey Leo" heard late. It stays quiet, unless it is
-  # arbitration_takeover_margin_db louder: then it takes the turn, and a
-  # quieter winner that has not begun its reply is cancelled. 0 is off.
+  # arbitration_takeover_margin_db louder: then it takes the turn once it
+  # passes the wake check, and a quieter winner that has not begun its reply
+  # is cancelled. Heard over 1 second from the winner, it is the same only
+  # when it is that much weaker. 0 is off.
   arbitration_same_utterance_ms: 1500
   # A second Dot starting the same wake phrase inside this many seconds
   # waits out Home Assistant's duplicate-wake cooldown. The earlier Dot's

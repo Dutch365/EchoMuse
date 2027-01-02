@@ -1,7 +1,7 @@
 """HV-495: a far Dot's late copy of one "Hey Leo" does not get its own turn.
 
-tests/data/hv495_contests.jsonl is the live arbitration log of 2027-01-01,
-verbatim but for `at`, the local time each group is known by. hv495_replay
+tests/data/hv495_contests.jsonl is the live arbitration log of 2027-01-01
+(and one group of 2026-12-14), verbatim but for `at`, the local time each group is known by. hv495_replay
 feeds its claims to the real WakeArbiter at their logged arrival times, on a
 virtual clock. The turn that gets stopped is driven through em_latewake and
 the real satellite.
@@ -22,6 +22,7 @@ finally:
     _oww_stub.uninstall()
 
 import em_arbiter  # noqa: E402
+import em_claims  # noqa: E402
 import em_esphome  # noqa: E402
 import em_latewake  # noqa: E402
 import em_noreply  # noqa: E402
@@ -84,15 +85,25 @@ def test_1635_kitchen_takes_the_turn_from_the_girls_room():
     stopped = []
     started, log = replay.simulate(
         rows, revoke=lambda loser, to: stopped.append((loser, to)) or "pipeline")
-    assert stopped == [(GIRLS, KITCHEN)]
-    assert KITCHEN in started and GIRLS not in started and LIVING not in started
+    assert stopped == [(GIRLS, KITCHEN)], "the Living Room stops nobody"
     record = next(r for r in log if r["reason"] == "late_takeover")
     assert record["winner"] == KITCHEN and record["replaced"] == GIRLS
     assert record["stopped"] == "pipeline" and record["takeover_basis"] == "snr"
-    # Living Room came 1.33 s after Kitchen took the turn.
-    assert (LIVING, "late_far_copy") in reasons(log)
-    # Master Bedroom came 2.3 s after: outside the window, still its own.
-    assert MASTER in started
+    # The Living Room came 1.33 s after the Kitchen took the turn, but heard
+    # it 1.60 s later and as clearly: it was the Dot that got "Pause the TV".
+    assert started == sorted([KITCHEN, LIVING])
+    assert (LIVING, "only") in reasons(log)
+    # The Master Bedroom is then the Living Room's copy: 0.62 s, far weaker.
+    assert (MASTER, "late_far_copy") in reasons(log)
+
+
+def test_1214_a_louder_copy_heard_over_a_second_later_keeps_its_turn():
+    rows = contest("12-14 21:51:38")
+    stopped = []
+    started, log = replay.simulate(
+        rows, revoke=lambda loser, to: stopped.append(loser) or "pipeline")
+    assert started == replay.simulate(rows, 0.0)[0] == sorted([KITCHEN, LIVING])
+    assert not stopped and [why for _, why in reasons(log)] == ["only", "only"]
 
 
 @pytest.mark.parametrize("at, loser, winner", [
@@ -138,6 +149,118 @@ def test_the_window_ends_after_the_grant(after_s, turns):
     rows = [claim(LIVING, 10.0, -50.0, 14.0, lag=0.1),
             claim(GIRLS, 10.05 + after_s, -75.0, 4.0)]
     assert len(replay.simulate(rows)[0]) == turns
+
+
+@pytest.mark.parametrize("gap, level, snr, turns", [
+    (1.0, -50.0, 14.0, 1),   # as strong, and near enough to be the same words
+    (1.1, -50.0, 14.0, 2),   # as strong, but its own request
+    (1.1, -55.0, 8.1, 2),    # 5.9 dB weaker is not clearly weaker
+    (1.1, -55.0, 8.0, 1),
+    (1.1, -49.0, 8.0, 2),    # lower SNR in a noisier room, but heard louder
+    (1.1, -56.0, None, 1),   # no SNR: by level
+    (1.1, -55.9, None, 2),
+    (1.1, -30.0, 34.0, 2),   # far louder: its own turn, and it stops nobody
+])
+def test_heard_over_a_second_apart_only_a_clearly_weaker_copy_is_silenced(
+        gap, level, snr, turns):
+    rows = [claim(LIVING, 10.0, -50.0, 14.0), claim(GIRLS, 10.0 + gap, level, snr)]
+    stopped = []
+    started, _ = replay.simulate(
+        rows, revoke=lambda loser, to: stopped.append(loser) or "pipeline")
+    assert len(started) == turns and not stopped
+
+
+@pytest.mark.parametrize("level, snr, contests", [
+    (-58.0, 3.0, 2), (-70.0, -4.0, 1)])
+def test_the_heard_limit_also_holds_for_an_open_contest(level, snr, contests):
+    # The Living Room is too faint to leave early; the Kitchen's claim arrives
+    # inside its hold but was heard 1.2 s before it.
+    rows = [claim(LIVING, 10.0, -60.0, 2.5, lag=0.05),
+            claim(KITCHEN, 10.1, level, snr, lag=1.35)]
+    started, log = replay.simulate(rows)
+    assert len(log) == contests and len(started) == contests
+
+
+def test_clearly_weaker_needs_something_to_compare():
+    C = em_arbiter.Claim
+    winner = C(0.0, "a", -50.0, floor_db=-64.0, gains=(1,))
+    def weaker(fresh):
+        return em_claims.clearly_weaker(fresh, winner, {}, 6.0)
+    assert not weaker(C(0.0, "b", None))
+    assert not weaker(C(0.0, "b", -80.0, gains=(2,)))
+    assert weaker(C(0.0, "b", -80.0, gains=(1,)))
+    # Room offsets count, as everywhere SNR is compared.
+    assert not em_claims.clearly_weaker(
+        C(0.0, "b", -60.0, floor_db=-68.0), winner, {"b": 1.0}, 6.0)
+
+
+# ── The louder Dot's wake check comes first ──────────────────────────────────
+
+def _takeover(*more, checks):
+    """Girls granted at 10.05, Kitchen clearly louder at 10.6."""
+    rows = [claim(GIRLS, 10.0, -75.0, 9.0, lag=0.0),
+            claim(KITCHEN, 10.6, -46.0, 20.0), *more]
+    stopped = []
+    started, log = replay.simulate(
+        rows, checks=checks,
+        revoke=lambda loser, to: stopped.append((loser, to)) or "pipeline")
+    return started, stopped, log
+
+
+def test_a_rejected_louder_dot_leaves_the_earlier_turn_alone():
+    started, stopped, log = _takeover(checks={KITCHEN: (0.8, False)})
+    assert started == [GIRLS] and not stopped
+    assert reasons(log) == [(GIRLS, "only"), (KITCHEN, "late_rejected")]
+    # The grant is still the Girls Room's: a weaker copy after the rejection
+    # stays quiet.
+    started, stopped, log = _takeover(
+        claim(MASTER, 11.45, -76.0, 4.0, lag=0.9), checks={KITCHEN: (0.3, False)})
+    assert started == [GIRLS] and not stopped
+    assert log[-1]["reason"] == "late_far_copy" and log[-1]["winner"] == GIRLS
+
+
+def test_an_accepted_louder_dot_takes_over_when_its_check_answers():
+    started, stopped, log = _takeover(checks={KITCHEN: (0.8, True)})
+    assert started == [KITCHEN] and stopped == [(GIRLS, KITCHEN)]
+    assert log[-1]["reason"] == "late_takeover"
+    assert log[-1]["decided_at"] == pytest.approx(11.4)
+
+
+def test_the_earlier_dot_rejected_meanwhile_leaves_the_louder_one_the_turn():
+    started, stopped, log = _takeover(
+        checks={GIRLS: (1.0, False), KITCHEN: (0.8, True)})
+    assert started == [KITCHEN] and not stopped
+    assert reasons(log) == [(GIRLS, "only"), (KITCHEN, "only")]
+
+
+@pytest.mark.parametrize("accepted, turns", [(True, [KITCHEN]), (False, [GIRLS, LIVING])])
+def test_a_copy_of_a_dot_still_being_checked_waits_for_the_answer(accepted, turns):
+    """Heard 1.3 s after the Girls Room, so not its copy, but 0.8 s after the
+    Kitchen: two Dots must not answer the Kitchen's words."""
+    started, stopped, log = _takeover(
+        claim(LIVING, 11.3, -52.0, 16.0, lag=0.0), checks={KITCHEN: (1.2, accepted)})
+    assert started == sorted(turns)
+    assert stopped == ([(GIRLS, KITCHEN)] if accepted else [])
+    assert (LIVING, "late_far_copy" if accepted else "only") in reasons(log)
+
+
+def test_two_louder_dots_checked_at_once_leave_one_turn():
+    for first, second in ((0.3, 0.6), (0.6, 0.3)):
+        started, stopped, _ = _takeover(
+            claim(LIVING, 10.65, -47.0, 19.0),
+            checks={KITCHEN: (first, True), LIVING: (second, True)})
+        assert len(started) == 1 and started[0] in (KITCHEN, LIVING)
+        assert [loser for loser, _ in stopped] == [GIRLS]
+
+
+def test_a_separate_request_granted_during_the_check_is_left_alone():
+    """The Master Bedroom's own request is granted while the Kitchen is being
+    checked. The Kitchen still takes the Girls Room's turn, and only that."""
+    started, stopped, log = _takeover(
+        claim(MASTER, 11.7, -40.0, 30.0, lag=0.0), checks={KITCHEN: (1.6, True)})
+    assert started == sorted([KITCHEN, MASTER])
+    assert stopped == [(GIRLS, KITCHEN)]
+    assert log[-1]["reason"] == "late_takeover" and log[-1]["replaced"] == GIRLS
 
 
 def test_losers_do_not_extend_the_window():
@@ -337,7 +460,69 @@ def test_the_controller_passes_the_window_and_the_hook(monkeypatch):
     asyncio.run(em_controller._claim_wake(d, None, score=0.9))
     assert seen["same_utterance_s"] == 1.5
     assert seen["revoke"] is em_latewake.revoke
+    assert asyncio.run(seen["confirm"]()) is True, "no wake check is an accept"
     assert d.wake_ceded_to == "", "a mark from an earlier wake does not stop this one"
+
+
+@pytest.fixture
+def real_claims(monkeypatch):
+    """_claim_wake against a real arbiter, for Dots with no turn running yet."""
+    monkeypatch.setenv("EM_ARBITRATION_MODE", "nearest")
+    monkeypatch.setenv("EM_WAKE_ARBITRATION_LOG", "")
+    monkeypatch.setattr(em_controller, "_arbitration_hold", lambda: 0.35)
+    monkeypatch.setattr(em_controller.em_reliability, "_cool", {})
+    monkeypatch.setattr(em_esphome, "get_server", lambda _id: None)
+    arb = em_arbiter.WakeArbiter()
+    monkeypatch.setattr(em_controller.em_multiwake, "arbiter", lambda phrase: arb)
+    dots = {s: _device([], s) for s in (GIRLS, MASTER, KITCHEN)}
+    monkeypatch.setattr(em_state, "devices", dots)
+    for d in dots.values():
+        d.noise_floor = 0.0001  # -80 dBFS
+        d.wake_ceded_to = "an earlier wake"
+
+    def go(serial, level, verify=None):
+        now = asyncio.get_running_loop().time()
+        return em_controller._claim_wake(
+            dots[serial], now, (level, level), score=0.9, verify=verify)
+    return types.SimpleNamespace(dots=dots, claim=go)
+
+
+def test_a_takeover_as_the_contest_resolves_is_not_erased(real_claims):
+    """The Master Bedroom joins the Girls Room's contest and wins it. Before
+    it has resumed, the Kitchen's louder claim takes the turn."""
+    async def girls_then_kitchen():
+        won = await real_claims.claim(GIRLS, -77.0)
+        # Same tick as the decision: the Master Bedroom has not run yet.
+        return won, await real_claims.claim(KITCHEN, -45.0)
+
+    async def go():
+        return await asyncio.gather(
+            girls_then_kitchen(), real_claims.claim(MASTER, -70.0))
+    (girls_won, kitchen_won), master_won = asyncio.run(go())
+    assert girls_won == master_won == MASTER and kitchen_won == KITCHEN
+    assert em_arbiter.take_ceded(real_claims.dots[MASTER]) == KITCHEN
+    assert em_arbiter.take_ceded(real_claims.dots[KITCHEN]) == ""
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_the_controller_revokes_only_on_its_own_wake_checks_accept(real_claims, accepted):
+    async def go():
+        assert await real_claims.claim(MASTER, -70.0) == MASTER
+        answer = asyncio.get_running_loop().create_future()
+
+        async def check():
+            return await answer
+        verify = asyncio.create_task(check())
+        kitchen = asyncio.create_task(real_claims.claim(KITCHEN, -45.0, verify))
+        await asyncio.sleep(0.05)
+        master = real_claims.dots[MASTER]
+        assert not kitchen.done() and not master.wake_ceded_to, "nobody stopped yet"
+        answer.set_result(accepted)
+        # Rejected, it is told it won, so that _private_wake_turn rejects it.
+        assert await kitchen == KITCHEN
+        assert await em_controller.em_wakeverify.finish(verify) is accepted
+        assert em_arbiter.take_ceded(master) == (KITCHEN if accepted else "")
+    asyncio.run(go())
 
 
 def test_the_option_defaults_to_1500_and_zero_turns_it_off():
@@ -351,7 +536,9 @@ def test_the_option_defaults_to_1500_and_zero_turns_it_off():
 def test_the_replay_report_runs_and_flags_nothing_that_day():
     lines = []
     total = replay.report(DATA, out=lines.append)
-    assert total["groups"] == 9
+    assert total["groups"] == 10
     assert total["groups now answered by a quieter Dot"] == 0
     assert total["groups where window-off replay differs from the log"] == 0
     assert any("late_takeover: kitchen over girls" in line for line in lines)
+    assert any("heard 1.60s apart: living after kitchen, keeps its own turn" in line
+               for line in lines)

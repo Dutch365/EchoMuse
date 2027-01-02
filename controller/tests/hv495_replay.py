@@ -17,8 +17,12 @@ phrases are told apart by their separate contest_id counters.
 
 Assumed, because the log does not say: the early mark was 150 ms from 3 dB SNR
 up (what the log's own early exits show), gains were
-equal, no reply had begun when a louder copy arrived, and no winner was
-released (rejected by the wake check, or finished) before a late copy came.
+equal, no reply had begun when a louder copy arrived, the wake check accepted
+every claim at once, and no winner was released (rejected, or finished) before
+a late copy came.
+
+A late copy heard more than LATE_COPY_HEARD_S from the winner is printed with
+that gap ("heard 1.60s apart"), whether it was silenced or kept its turn.
 """
 
 import argparse
@@ -32,6 +36,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import em_arbiter  # noqa: E402
+import em_claims  # noqa: E402
 import em_listen  # noqa: E402
 
 ROOMS = {
@@ -43,7 +48,7 @@ ROOMS = {
 GAP_S = 2.5
 WINDOW_S = 0.3
 SAME_S = em_arbiter.DEFAULT_SAME_UTTERANCE_MS / 1000.0
-LATE = ("late_loser", "late_far_copy", "late_reply_started")
+LATE = ("late_loser", "late_far_copy", "late_reply_started", "late_rejected")
 
 
 def room(serial):
@@ -143,9 +148,12 @@ def _playback(claim):
     return {}
 
 
-def simulate(records, same_s=SAME_S, revoke=None):
+def simulate(records, same_s=SAME_S, revoke=None, checks=None):
     """(started, log): serials that started a turn and kept it, and the
-    arbiter's own records, for one arbiter's part of a group."""
+    arbiter's own records, for one arbiter's part of a group.
+
+    `checks` maps a serial to its wake check: (seconds from arrival, accepted).
+    """
     todo = claims_of(records)
     knobs = next((r["window"] for r in records if r["window"]["hold_s"]), {
         "hold_s": 0.35, "min_wait_s": 0.15, "cap_s": 0.6})
@@ -160,6 +168,12 @@ def simulate(records, same_s=SAME_S, revoke=None):
     async def one(arb, claim):
         loop = asyncio.get_running_loop()
         await asyncio.sleep(arrival(claim) - loop.time())
+        takes, accepted = (checks or {}).get(claim["serial"], (0.0, True))
+        answers_at = loop.time() + takes
+
+        async def check():
+            await asyncio.sleep(max(0.0, answers_at - loop.time()))
+            return accepted
         won = await arb.contest(
             claim["serial"], WINDOW_S, heard_at=claim["heard_at"],
             slack_s=em_listen.MAX_ARB_SLACK_S, hold_s=knobs["hold_s"],
@@ -167,9 +181,13 @@ def simulate(records, same_s=SAME_S, revoke=None):
             peak=claim["peak"], early_s=0.15, early_min_snr_db=3.0, mode="nearest",
             min_wait_s=knobs["min_wait_s"], cap_s=knobs["cap_s"],
             barge_score=claim.get("barge_score"), log_path="",
-            same_utterance_s=same_s, revoke=stop, **_playback(claim))
-        if won == claim["serial"]:
-            started.append(won)
+            same_utterance_s=same_s, revoke=stop, confirm=check, **_playback(claim))
+        if won != claim["serial"]:
+            return
+        started.append(won)  # the wake is this Dot's; its turn waits for the check
+        if not await check():
+            arb.release(won)
+            started.remove(won)
 
     async def main():
         arb = em_arbiter.WakeArbiter()
@@ -194,7 +212,7 @@ def replay_group(group, same_s=SAME_S):
         off += [(s, arb) for s in simulate(part, 0.0)[0]]
         won, records = simulate(part, same_s)
         on += [(s, arb) for s in won]
-        log += records
+        log += [{**r, "arb": arb} for r in records]
     return logged_starts(group), sorted(off), sorted(on), log
 
 
@@ -214,6 +232,26 @@ def quieter(group, before, after):
         kept = [v for v in kept if v is not None]
         if mine is not None and kept and mine > max(kept):
             out.append((serial, mine - max(kept)))
+    return out
+
+
+def wide_gaps(log):
+    """(late Dot, granted Dot, seconds, silenced) for every claim that came in
+    the arrival window but was heard outside LATE_COPY_HEARD_S of the grant.
+    Each phrase has its own grant."""
+    out, grants = [], {}
+    for r in log:
+        granted = grants.get(r["arb"])
+        fresh = r["claims"][-1]
+        if (granted is not None and fresh["serial"] != granted[0]["serial"]
+                and arrival(fresh) - granted[1] <= SAME_S):
+            gap = abs(fresh["heard_at"] - granted[0]["heard_at"])
+            if gap > em_claims.LATE_COPY_HEARD_S:
+                out.append((fresh["serial"], granted[0]["serial"], gap,
+                            r["reason"] == "late_far_copy"))
+        if r["reason"] not in LATE and r["winner"]:
+            won = next(c for c in r["claims"] if c["serial"] == r["winner"])
+            grants[r["arb"]] = (won, r["decided_at"])
     return out
 
 
@@ -263,6 +301,11 @@ def report(path, start=None, end=None, out=print):
                 out(f"     {r['reason']}: {room(who)}"
                     + (f" over {room(r['replaced'])} ({r['takeover_basis']})"
                        if r.get("replaced") else f", {room(r['winner'])} keeps the turn"))
+        for late, kept, gap, silenced in wide_gaps(log):
+            total["heard over 1 s apart, kept its turn"] += not silenced
+            total["heard over 1 s apart, clearly weaker, silenced"] += silenced
+            out(f"     heard {gap:.2f}s apart: {room(late)} after {room(kept)}, "
+                + ("clearly weaker, silenced" if silenced else "keeps its own turn"))
         for serial, lead in flags:
             out(f"   FLAG quieter Dot answers: {room(serial)} was {lead:.1f} dB louder")
     out("\n-- summary")

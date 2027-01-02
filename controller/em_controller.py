@@ -3386,13 +3386,15 @@ def _arbitration_hold() -> float:
 
 
 async def _claim_wake(device: "Device", heard_at: float | None,
-                      level: tuple[float, float] | None = None,
-                      by: str = "controller",
+                      level: tuple[float, float] | None = None, by: str = "controller",
                       over_playback: bool = False,
-                      score: float | None = None, phrase: str = "", barge_score: float | None = None) -> str:
+                      score: float | None = None, phrase: str = "",
+                      barge_score: float | None = None, verify=None) -> str:
     """Claim the utterance for `device`. Loudness still picks; see em_arbiter.
     `phrase` "" is the house word; a personal phrase contests only its own
-    (em_multiwake.arbiter), never cooling or cooled by the house word's."""
+    (em_multiwake.arbiter), never cooling or cooled by the house word's.
+    `verify`, this wake's check, is answered before it stops another's turn."""
+    device.wake_ceded_to = ""  # before the contest: a takeover can mark it as it resolves (HV-495)
     arbiter = em_multiwake.arbiter(phrase)
     hold = _arbitration_hold()
     nearest = em_arbiter.nearest_settings()
@@ -3427,13 +3429,11 @@ async def _claim_wake(device: "Device", heard_at: float | None,
             log_path=nearest["log_path"],
             room=getattr(device, "label", "") or "",
             leo_self=em_arbiter.leo_self_of(device.device_id), barge_score=barge_score,
-            revoke=em_latewake.revoke,
+            revoke=em_latewake.revoke, confirm=lambda: em_wakeverify.finish(verify),
             **em_arbiter.contest_switches(nearest),
         )
         em_reliability.note_claim(device, device.device_id if phrase else won_by,
                                   level_db, floor_db)
-    if won_by == device.device_id:
-        device.wake_ceded_to = ""  # a mark left by an earlier wake is not this one's
     now = asyncio.get_event_loop().time()
     if hold > 0:
         ago = (now - heard_at) * 1000.0 if heard_at is not None else 0.0
@@ -3553,7 +3553,7 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
                                        _device_level(ev), by="device",
                                        over_playback=bool(ev.get("barge")),
                                        score=em_multiwake.arb_score(wake, score, threshold),
-                                       phrase=wake.arb_key)
+                                       phrase=wake.arb_key, verify=verify)
         if not serves or won_by != device.device_id:
             wake_info = device.last_wake
             device.last_wake = None
@@ -4330,7 +4330,7 @@ async def _stream_listen(device: Device):
                                 device, heard_at,
                                 device.wake_levels.measure(device.mic_gain_db),
                                 over_playback=bool(ringing or device.speaking),
-                                score=float(score))
+                                score=float(score), verify=verify)
                         if not serves or won_by != device.device_id:
                             wake_info = device.last_wake
                             device.oww_paused.clear()
