@@ -1,8 +1,9 @@
 """HV-495: a far Dot's late copy of one "Hey Leo" does not get its own turn.
 
 tests/data/hv495_contests.jsonl is the live arbitration log of 2027-01-01
-(and one group of 2026-12-14), verbatim but for `at`, the local time each group is known by. hv495_replay
-feeds its claims to the real WakeArbiter at their logged arrival times, on a
+(and groups of 2026-12-14 and 12-18), verbatim but for `at`, the local time
+each group is known by. Contest 32/33 of 2026-12-11 is older than the log, so
+its numbers and timing are test_hv114_arbitration's. hv495_replay feeds its claims to the real WakeArbiter at their logged arrival times, on a
 virtual clock. The turn that gets stopped is driven through em_latewake and
 the real satellite.
 """
@@ -29,6 +30,7 @@ import em_noreply  # noqa: E402
 import em_start  # noqa: E402
 import em_state  # noqa: E402
 import hv495_replay as replay  # noqa: E402
+import test_hv114_arbitration as hv114  # noqa: E402
 import test_personal_wake_turn as private  # noqa: E402
 from test_personal_wake_turn import _device, _ev, _kinds  # noqa: E402
 from test_run_end_after_stt import ET, satellite, send  # noqa: E402
@@ -63,10 +65,13 @@ def reasons(log):
 
 @pytest.mark.parametrize("at, before, after, quiet", [
     ("15:54:22", {KITCHEN, LIVING}, {KITCHEN}, {LIVING}),
+    # The Kitchen took over the Girls Room's turn, beside the Living Room's.
+    ("15:55:09", {LIVING, KITCHEN}, {LIVING}, {GIRLS, MASTER, KITCHEN}),
     ("15:55:39", {LIVING, GIRLS}, {LIVING}, {GIRLS}),
     ("15:56:30", {LIVING, MASTER}, {LIVING}, {MASTER, GIRLS}),
     ("15:56:50", {LIVING, MASTER}, {LIVING}, {MASTER}),
     ("17:05:48", {LIVING, KITCHEN}, {LIVING}, {KITCHEN}),
+    ("12-18 13:59:35", {KITCHEN, LIVING}, {KITCHEN}, {LIVING}),
 ])
 def test_a_late_weaker_or_similar_copy_stays_quiet(at, before, after, quiet):
     rows = contest(at)
@@ -108,7 +113,7 @@ def test_1214_a_louder_copy_heard_over_a_second_later_keeps_its_turn():
 
 @pytest.mark.parametrize("at, loser, winner", [
     ("14:01:51", GIRLS, LIVING), ("14:26:44", MASTER, KITCHEN),
-    ("17:05:58", GIRLS, LIVING),
+    ("17:05:58", GIRLS, LIVING), ("12-18 10:29:13", KITCHEN, LIVING),
 ])
 def test_takeovers_before_the_grant_is_told_are_unchanged(at, loser, winner):
     rows = contest(at)
@@ -116,6 +121,50 @@ def test_takeovers_before_the_grant_is_told_are_unchanged(at, loser, winner):
     assert off == on
     assert on[0] == [winner]
     assert reasons(on[1]) == [(loser, "only"), (winner, "takeover")]
+
+
+def test_1218_a_late_loser_is_unchanged():
+    rows = contest("12-18 12:32:30")
+    off, on = _untimed(replay.simulate(rows, 0.0)), _untimed(replay.simulate(rows))
+    assert off == on
+    assert on[0] == [KITCHEN]
+    assert reasons(on[1]) == [(KITCHEN, "only"), (LIVING, "late_loser")]
+
+
+# Contest 32/33, 2026-12-11 14:49:14: the near Kitchen's claim lands 181 ms
+# after the far Living Room left at the early mark.
+
+def _hv114(monkeypatch, answer, **kw):
+    """HV-114's replay with the HV-495 window on. `answer` is what stopping
+    the Living Room's turn returns, "" once its reply has begun."""
+    stopped = []
+    monkeypatch.setitem(hv114.LIVE, "same_utterance_s", replay.SAME_S)
+    monkeypatch.setitem(hv114.LIVE, "revoke",
+                        lambda loser, to: stopped.append((loser, to)) or answer)
+    won_lr, won_k, first, record, _ = hv114._replay_1449(**kw)
+    assert first["early_exit"] is True and first["winner"] == LIVING
+    return won_lr, won_k, record, stopped
+
+
+def test_hv114_the_kitchen_still_takes_the_turn_before_anyone_is_told(monkeypatch):
+    won_lr, won_k, record, stopped = _hv114(monkeypatch, "pipeline")
+    assert won_lr == won_k == KITCHEN and not stopped, "no turn had started"
+    assert record["reason"] == "takeover" and record["takeover_basis"] == "level"
+
+
+def test_hv114_the_grant_stands_once_the_reply_has_begun(monkeypatch):
+    won_lr, won_k, record, _ = _hv114(monkeypatch, "", mark_pipeline=True)
+    assert won_lr == won_k == LIVING
+    assert record["reason"] == "late_reply_started"
+
+
+def test_hv114_a_pipeline_with_no_reply_yet_is_stopped(monkeypatch):
+    """HV-495 changed this on purpose, as at 16:35:42: a started pipeline
+    alone no longer protects the far Dot from one 7.8 dB louder."""
+    won_lr, won_k, record, stopped = _hv114(monkeypatch, "pipeline", mark_pipeline=True)
+    assert won_lr == LIVING and won_k == KITCHEN
+    assert stopped == [(LIVING, KITCHEN)], "told it won, then stopped"
+    assert record["reason"] == "late_takeover" and record["takeover_basis"] == "level"
 
 
 @pytest.mark.parametrize("snr", [14.0, 1.0])
@@ -533,10 +582,10 @@ def test_the_option_defaults_to_1500_and_zero_turns_it_off():
         assert em_arbiter.nearest_settings(env_)["same_utterance_s"] == want
 
 
-def test_the_replay_report_runs_and_flags_nothing_that_day():
+def test_the_replay_report_runs_and_flags_nothing():
     lines = []
     total = replay.report(DATA, out=lines.append)
-    assert total["groups"] == 10
+    assert total["groups"] == 14
     assert total["groups now answered by a quieter Dot"] == 0
     assert total["groups where window-off replay differs from the log"] == 0
     assert any("late_takeover: kitchen over girls" in line for line in lines)
