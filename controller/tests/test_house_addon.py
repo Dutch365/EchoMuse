@@ -23,7 +23,7 @@ FORK_MAIN_OPTIONS = {
     'arbitration_early_ms', 'arbitration_early_snr_gate', 'arbitration_hold_ms',
     'arbitration_min_snr_db', 'arbitration_min_wait_ms', 'arbitration_mode',
     'arbitration_room_offsets_db', 'arbitration_takeover',
-    'arbitration_takeover_margin_db', 'arbitration_takeover_max_ms',
+    'arbitration_same_utterance_ms', 'arbitration_takeover_margin_db', 'arbitration_takeover_max_ms',
     'cue_address', 'cue_min_chars', 'cue_min_words', 'cue_wake_score', 'debug',
     'device_approval', 'echo_handoff_margin_db', 'echo_margin_db',
     'echo_override_db', 'echo_solo_min_score', 'esphome_port_base',

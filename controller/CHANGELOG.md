@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased (HV-495, far Dots stay quiet)
+
+House build (Dutch365/home-voice-hub#675). Controller only; no firmware update.
+
+### Fixed
+
+- **A far Dot no longer answers a "Hey Leo" that a nearer Dot already has.** Copies of one wake word can reach the controller over a second apart. A late copy used to start its own turn. Now another Dot's wake that arrives within 1.5 seconds of the first Dot's turn, and was heard within 1 second of it, counts as the same words, and that Dot stays quiet.
+- **When the far Dot was first, the near one takes over.** If the late copy is at least `arbitration_takeover_margin_db` (6 dB) louder, by level or by speech above the room's noise, it gets the turn. The quieter Dot is cancelled, along with its Home Assistant pipeline, but only once the louder Dot has passed the wake check. If the check refuses the louder Dot, the quieter one carries on.
+- **A Dot that heard "Hey Leo" more than 1 second after the first keeps its own turn,** unless it heard it clearly (6 dB) weaker. It may be a second request, so it does not cancel the first Dot either.
+- A Dot that heard you louder, or about as loud, is never cancelled. Nor is one whose reply has begun: then the louder Dot gets its own turn, as before.
+- Repeat wakes on the same Dot and interruptions work as before. Each personal phrase is compared only with itself. One Dot waking alone is no slower.
+- After such a takeover the near Dot can start up to 2 seconds late, because Home Assistant refuses the same wake word twice within 2 seconds. What you say meanwhile is kept and sent.
+- Two people in two rooms saying "Hey Leo" within 1 second of each other now get one answer, from the Dot that heard its person clearly louder, or else from the first.
+
+### Added
+
+- **`arbitration_same_utterance_ms`**, default 1500. It applies in `nearest` arbitration mode only. Rollback: set it to 0 and restart the add-on.
+- The arbitration log has four new reasons: `late_far_copy` (stayed quiet), `late_takeover` (took the turn; `stopped` says what was cancelled), `late_rejected` (louder, but the wake check refused it) and `late_reply_started` (louder, but the first Dot was already replying).
+
 ## Unreleased (HV-474, speech gate trial)
 
 House build (Dutch365/home-voice-hub#651). Controller only; no firmware update. Upstream EchoMuse #1445 and #1448, for chosen Dots only.

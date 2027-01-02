@@ -128,7 +128,7 @@ def env(monkeypatch):
     monkeypatch.setattr(em_wakeverify, "post_json", post)
 
     async def claim(device, heard_at, level=None, by="controller", over_playback=False,
-                    score=None, phrase="", barge_score=None):
+                    score=None, phrase="", barge_score=None, verify=None):
         state["claims"].append({"device": device.device_id, "score": score, "phrase": phrase})
         timeline.append(("claim", phrase or "house"))
         return state["winner"] or device.device_id

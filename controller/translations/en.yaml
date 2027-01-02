@@ -223,6 +223,16 @@ configuration:
     description: >-
       How much clearer, in adjusted SNR, a late claim must be to replace
       the winner. 6.
+  arbitration_same_utterance_ms:
+    name: Same wake word window (milliseconds)
+    description: >-
+      Nearest mode only. A second Dot whose wake arrives this soon after the
+      first is treated as hearing the same words late, and stays quiet. If it
+      heard them at least arbitration_takeover_margin_db louder and passes the
+      wake check it takes the turn, and the quieter Dot is cancelled unless it
+      has begun to reply. A Dot that heard them more than 1 second apart from
+      the first keeps its own turn, unless it heard them that much weaker.
+      1500. 0 turns it off.
   ha_wake_cooldown:
     name: Avoid Home Assistant duplicate wake
     description: >-

@@ -387,6 +387,23 @@ the first.
 The wake log line reports, for a controller-scored wake, how long after
 arrival it was scored and how long its frame spent in transit.
 
+**Late copies of one wake word, `nearest` mode only** (HV-495). Heard times
+of one utterance can differ by more than `wakeArbitrationMs` when a far Dot
+crosses late. So another Dot's claim that *arrives* within
+`arbitration_same_utterance_ms` (1500; 0 is off) of the contest opening, or of
+the turn being granted, is the same utterance too, if it was heard within 1 s
+of the winner (`LATE_COPY_HEARD_S`). It joins an open contest. After the grant
+it cedes, unless it leads the winner by `arbitration_takeover_margin_db` in
+level or SNR. Then it takes the turn once its own wake check accepts it, and
+the quieter winner's turn is cancelled: the one exception to "never revoked"
+above. Until the check answers, and if it refuses, the earlier turn carries on.
+A winner that is louder or similar, or whose reply has begun, is left alone.
+
+Heard more than 1 s from the winner, it cedes only when clearly weaker: SNR
+lower by that margin and no louder, or level lower by it when an SNR is
+missing. Otherwise it is its own request, gets its own contest, and cancels
+nobody. Barge-ins are not covered.
+
 **Each phrase is its own contest.** A personal phrase is arbitrated only
 against wakes of the same phrase, by score relative to each Echo's threshold
 for it, so a "Hey Leo" in one room never cancels a personal phrase in another

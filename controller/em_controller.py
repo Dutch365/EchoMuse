@@ -86,6 +86,7 @@ from version import VERSION as CONTROLLER_VERSION
 import em_releases
 import em_state
 import em_arbiter
+import em_latewake
 import em_auth as auth
 import em_api as api
 import em_pki
@@ -3385,13 +3386,15 @@ def _arbitration_hold() -> float:
 
 
 async def _claim_wake(device: "Device", heard_at: float | None,
-                      level: tuple[float, float] | None = None,
-                      by: str = "controller",
+                      level: tuple[float, float] | None = None, by: str = "controller",
                       over_playback: bool = False,
-                      score: float | None = None, phrase: str = "", barge_score: float | None = None) -> str:
+                      score: float | None = None, phrase: str = "",
+                      barge_score: float | None = None, verify=None) -> str:
     """Claim the utterance for `device`. Loudness still picks; see em_arbiter.
     `phrase` "" is the house word; a personal phrase contests only its own
-    (em_multiwake.arbiter), never cooling or cooled by the house word's."""
+    (em_multiwake.arbiter), never cooling or cooled by the house word's.
+    `verify`, this wake's check, is answered before it stops another's turn."""
+    device.wake_ceded_to = ""  # before the contest: a takeover can mark it as it resolves (HV-495)
     arbiter = em_multiwake.arbiter(phrase)
     hold = _arbitration_hold()
     nearest = em_arbiter.nearest_settings()
@@ -3426,6 +3429,7 @@ async def _claim_wake(device: "Device", heard_at: float | None,
             log_path=nearest["log_path"],
             room=getattr(device, "label", "") or "",
             leo_self=em_arbiter.leo_self_of(device.device_id), barge_score=barge_score,
+            revoke=em_latewake.revoke, confirm=lambda: em_wakeverify.finish(verify),
             **em_arbiter.contest_switches(nearest),
         )
         em_reliability.note_claim(device, device.device_id if phrase else won_by,
@@ -3549,7 +3553,7 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
                                        _device_level(ev), by="device",
                                        over_playback=bool(ev.get("barge")),
                                        score=em_multiwake.arb_score(wake, score, threshold),
-                                       phrase=wake.arb_key)
+                                       phrase=wake.arb_key, verify=verify)
         if not serves or won_by != device.device_id:
             wake_info = device.last_wake
             device.last_wake = None
@@ -3592,6 +3596,14 @@ async def _private_wake_turn(device: Device, ev: dict) -> None:
             log.info(f"[{device.device_id}] Wake rejected by the second-stage checker")
             em_dbwriter.submit(db.log_device, device.device_id, "info", "controller",
                           "Wake rejected by the second-stage checker")
+            return
+        if to := em_arbiter.take_ceded(device):
+            # HV-495: a clearly louder Dot's late copy took the wake during the check.
+            device.last_wake = None
+            await device.listen_close(session, "ceded")
+            row.write("ceded", "late louder copy")
+            await leds_off(device)
+            log.info(f"[{device.device_id}] Wake ceded to {to} (late, clearly louder)")
             return
         if wake.personal and _ringing_devices():
             await _hold_alarms()
@@ -4318,7 +4330,7 @@ async def _stream_listen(device: Device):
                                 device, heard_at,
                                 device.wake_levels.measure(device.mic_gain_db),
                                 over_playback=bool(ringing or device.speaking),
-                                score=float(score))
+                                score=float(score), verify=verify)
                         if not serves or won_by != device.device_id:
                             wake_info = device.last_wake
                             device.oww_paused.clear()
@@ -4400,6 +4412,11 @@ async def _stream_listen(device: Device):
                             verify = None
                             await _drop_rejected_wake(device, model_reset)
                             continue
+                        if to := em_arbiter.take_ceded(device):  # HV-495
+                            verify = None
+                            await _drop_rejected_wake(
+                                device, model_reset, f"Wake ceded to {to} (late, clearly louder)")
+                            continue
                         verify = None
                         if getattr(device, "wake_sound", False) and device.wake_cue_capable:
                             await device.play_cue("wake")
@@ -4448,18 +4465,19 @@ async def _stream_listen(device: Device):
         raise
 
 
-async def _drop_rejected_wake(device: Device, model_reset) -> None:
-    """The checker refused the wake that won arbitration. Nobody answers."""
+async def _drop_rejected_wake(
+        device: Device, model_reset,
+        why: str = "Wake rejected by the second-stage checker") -> None:
+    """The wake that won arbitration starts no turn here: the checker refused
+    it, or a clearly louder Dot took it meanwhile (`why`)."""
     em_multiwake.release(device.device_id)
     device.oww_paused.clear()
     device.oww_paused_since = None
     device.last_wake = None
     await device.beam_unlock()
     await leds_off(device)
-    log.info(f"[{device.device_id}] Wake rejected by the second-stage checker")
-    em_dbwriter.submit(
-        db.log_device, device.device_id, "info", "controller",
-        "Wake rejected by the second-stage checker")
+    log.info(f"[{device.device_id}] {why}")
+    em_dbwriter.submit(db.log_device, device.device_id, "info", "controller", why)
     await model_reset
 
 

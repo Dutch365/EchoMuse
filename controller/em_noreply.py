@@ -28,6 +28,8 @@ log = logging.getLogger("echomuse")
 # Outcomes that are not failures. Empty is a row that never recorded one.
 _OK = frozenset({
     "", "ok", "answered", "cancelled", "barged", "superseded",
+    # A clearly louder Dot took the same wake (HV-495); it answers.
+    "ceded",
     # HA ended the turn on purpose with nothing to say ("never mind").
     "silent_reply",
 })

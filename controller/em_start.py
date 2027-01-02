@@ -75,6 +75,7 @@ OPTION_ENV_VARS = {
     "arbitration_takeover": "EM_ARBITRATION_TAKEOVER",
     "arbitration_takeover_max_ms": "EM_ARBITRATION_TAKEOVER_MAX_MS",
     "arbitration_takeover_margin_db": "EM_ARBITRATION_TAKEOVER_MARGIN_DB",
+    "arbitration_same_utterance_ms": "EM_ARBITRATION_SAME_UTTERANCE_MS",
     "ha_wake_cooldown": "EM_HA_WAKE_COOLDOWN",
     "ha_wake_cooldown_s": "EM_HA_WAKE_COOLDOWN_S",
     "arb_score_mode": "EM_ARB_SCORE_MODE",
