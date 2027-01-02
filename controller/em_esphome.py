@@ -2248,12 +2248,6 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         """
         if not self._turn_active:
             return
-        if abort_ha:
-            self.abort_ha_run()
-            log.info(f"[{self._log_name}] Turn cancelled (HA pipeline aborted)")
-        else:
-            log.info(f"[{self._log_name}] Turn cancelled (local only)")
-        self._turn_cancelled = True
         # WHY it was cancelled, which the outcome needs and the flag alone
         # cannot say. _turn_cancelled is set by the dot button, by a mute and
         # by a barge during thinking, and recording all three as "cancelled"
@@ -2264,9 +2258,15 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # triggered by barge-in — could only ever find a PLAYBACK barge, so a
         # device false-triggering during thinking was invisible to the one
         # query built to find it.
-        # First reason wins: a mute that follows a barge does not relabel it.
+        # First reason wins, so it is set before abort_ha_run adds "barged".
         if self._turn_end_reason is None:
             self._turn_end_reason = reason
+        if abort_ha:
+            self.abort_ha_run()
+            log.info(f"[{self._log_name}] Turn cancelled (HA pipeline aborted)")
+        else:
+            log.info(f"[{self._log_name}] Turn cancelled (local only)")
+        self._turn_cancelled = True
         self._tts_event.set()  # unblock any waiting coroutine
 
     def abort_ha_run(self) -> None:

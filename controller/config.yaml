@@ -182,6 +182,12 @@ options:
   arbitration_takeover: true
   arbitration_takeover_max_ms: 250
   arbitration_takeover_margin_db: 6
+  # Nearest mode only. Another Dot's claim arriving within this many
+  # milliseconds of the contest opening, or of the turn being granted, is
+  # the same "Hey Leo" heard late. It stays quiet, unless it is
+  # arbitration_takeover_margin_db louder: then it takes the turn, and a
+  # quieter winner that has not begun its reply is cancelled. 0 is off.
+  arbitration_same_utterance_ms: 1500
   # A second Dot starting the same wake phrase inside this many seconds
   # waits out Home Assistant's duplicate-wake cooldown. The earlier Dot's
   # pipeline is left running (HV-255). Off starts immediately.
@@ -299,6 +305,7 @@ schema:
   arbitration_takeover: "bool"
   arbitration_takeover_max_ms: "int(0,2000)"
   arbitration_takeover_margin_db: "float(0,40)"
+  arbitration_same_utterance_ms: "int(0,5000)"
   ha_wake_cooldown: "bool"
   ha_wake_cooldown_s: "float(0,10)"
   arb_score_mode: "list(off|shadow|live)"

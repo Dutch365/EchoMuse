@@ -40,6 +40,7 @@
  "em_ingressauth.py": 99.0,
  "em_internal_install.py": 99.0,
  "em_labels.py": 99.0,
+ "em_latewake.py": 99.0,
  "em_limiter.py": 90.0,
  "em_linkauth.py": 99.0,
  "em_linklog.py": 89.0,

@@ -109,6 +109,20 @@ waited on every wake in every fleet and ranked by a ratio that could not tell
 Echoes apart (0.9/1.15/0.93). This one measures something that separates them
 by 11dB or more, and keeps time as the answer whenever it does not.
 
+**One utterance is also bounded by ARRIVAL** (HV-495, nearest mode only).
+`window_s` compares heard times, and the copies of one "Hey Leo" are often
+heard 0.3-1.8 s apart: a far Dot crosses late, or dates its wake late. Each
+such copy opened its own contest and won it as "only" (2027-01-01 16:35:42:
+the Girls Room answered at -75.6 dBFS while the Kitchen heard -46.5). So
+another Dot's claim that arrives within `same_utterance_s` of the contest
+opening, or of the grant, is the same utterance whatever it says it heard. In
+an open contest it joins. After the grant it loses (`late_far_copy`) unless it
+leads the winner by the takeover margin in level or SNR; then it takes the
+turn (`late_takeover`), and `revoke` stops the quieter winner's turn if that
+has not begun its reply. That is the one case where a told winner is revoked;
+a louder or similar earlier winner never is (HV-255). Barge-ins are outside
+the rule on both sides. 0 turns it off.
+
 Pure asyncio, no imports from the rest of the controller — unit-tested
 in tests/test_arbiter.py.
 
@@ -173,6 +187,9 @@ DEFAULT_TAKEOVER_MARGIN_DB = 6.0
 # room) and an SNR-only comparison handed the turn to the far Dot.
 DEFAULT_TAKEOVER_TIE_DB = 1.0
 DEFAULT_TAKEOVER_SCORE_LEAD = 0.05
+# HV-495: another Dot's claim arriving this soon after the contest opened or
+# the turn was granted is the same utterance, whatever its heard time.
+DEFAULT_SAME_UTTERANCE_MS = 1500
 # Home Assistant drops a second pipeline for the same phrase inside 2 s
 # (WAKE_WORD_COOLDOWN). 2.05 clears that edge.
 DEFAULT_HA_WAKE_COOLDOWN_S = 2.05
@@ -359,6 +376,9 @@ def nearest_settings(env=None) -> dict:
         "takeover_margin_db": _float_opt(
             raw.get("EM_ARBITRATION_TAKEOVER_MARGIN_DB"),
             DEFAULT_TAKEOVER_MARGIN_DB, 0, 40),
+        "same_utterance_s": _float_opt(
+            raw.get("EM_ARBITRATION_SAME_UTTERANCE_MS"),
+            DEFAULT_SAME_UTTERANCE_MS, 0, 5000) / 1000.0,
         "ha_wake_cooldown": _bool_opt(raw.get("EM_HA_WAKE_COOLDOWN"), True),
         "ha_wake_cooldown_s": _float_opt(
             raw.get("EM_HA_WAKE_COOLDOWN_S"),
@@ -628,6 +648,33 @@ def takeover_basis(fresh: Claim, granted: Claim, offsets: dict, margin: float,
     return None
 
 
+def late_takeover_basis(fresh: Claim, granted: Claim, others: list,
+                        offsets: dict, margin: float,
+                        echo_margin_db: float) -> str | None:
+    """`level` or `snr` when a late copy is clearly the nearer Dot, or None.
+
+    Stricter than takeover_basis, because it can stop a turn already running:
+    a score lead is not enough, an SNR lead does not beat a Dot that heard the
+    speech louder, and a copy clearly weaker than any other claim for the
+    utterance is not the nearest.
+    """
+    if _suspect(fresh, echo_margin_db) or fresh.leo_self:
+        return None
+    basis = takeover_basis(fresh, granted, offsets, margin)
+    if basis not in ("level", "snr"):
+        return None
+    if (basis == "snr" and _levels_comparable(fresh, granted)
+            and fresh.level < granted.level):
+        return None
+    for other in others:
+        if (other.device_id in (fresh.device_id, granted.device_id)
+                or other.leo_self or _suspect(other, echo_margin_db)):
+            continue
+        if takeover_basis(other, fresh, offsets, margin) in ("level", "snr"):
+            return None
+    return basis
+
+
 def _neg_serial(claim: Claim):
     # max() cannot take a lowest string. Rank by inverted code points.
     return tuple(-ord(ch) for ch in claim.device_id)
@@ -758,6 +805,7 @@ def contest_switches(settings: dict) -> dict:
     keys = (
         "early_snr_gate", "early_min_snr_db", "takeover",
         "takeover_max_s", "takeover_margin_db", "echo_override_db",
+        "same_utterance_s",
     )
     return {key: settings[key] for key in keys}
 
@@ -779,6 +827,27 @@ def note_pipeline_error(satellite, data: dict) -> None:
     satellite._tts_abort.set()
 
 
+def take_ceded(device) -> str:
+    """The Dot that took this Dot's won wake before its pipeline started, once.
+
+    Set by em_latewake.revoke; "" when the wake is still this Dot's.
+    """
+    to = getattr(device, "wake_ceded_to", "") or ""
+    if to:
+        device.wake_ceded_to = ""
+    return to
+
+
+def _ceded_before_start(device, phrase: str) -> bool:
+    """A wake turn only: a button turn (no phrase) is nobody else's."""
+    to = take_ceded(device) if phrase else ""
+    if to:
+        log.info("[%s] reason=late_takeover — %s has the turn, not starting",
+                 device.device_id, to)
+        device.last_turn_outcome = "ceded"
+    return bool(to)
+
+
 async def guard_ha_start(device, phrase: str, arbiter) -> bool:
     """Wait out HA's per-phrase cooldown, then mark `arbiter`'s pipeline started.
 
@@ -790,6 +859,8 @@ async def guard_ha_start(device, phrase: str, arbiter) -> bool:
     the frames it buffered meanwhile.
     False: the mic queue cannot hold the wait. The turn logs ha_cooldown
     and does not call Home Assistant. Frames already queued stay queued.
+    False too when a clearly louder Dot took this wake meanwhile (HV-495);
+    no start is recorded, so that Dot has none of ours to wait out.
     """
     settings = nearest_settings()
     if phrase and settings["ha_wake_cooldown"]:
@@ -806,6 +877,9 @@ async def guard_ha_start(device, phrase: str, arbiter) -> bool:
             log.info("[%s] waiting %.0fms for HA wake cooldown on %r",
                      device.device_id, wait_s * 1000, phrase)
             await asyncio.sleep(wait_s)
+    if _ceded_before_start(device, phrase):
+        return False
+    if phrase and settings["ha_wake_cooldown"]:
         ha_cooldown.note_start(phrase, device.device_id, time.monotonic())
     arbiter.mark_pipeline_started()
     return True
@@ -831,6 +905,8 @@ async def after_ha_start(device, satellite, phrase, trace, run_turn,
     if delay > 0:
         await asyncio.sleep(delay)
     satellite._duplicate_retry = False
+    if _ceded_before_start(device, phrase):
+        return
     ha_cooldown.note_start(phrase, device.device_id, time.monotonic())
     await run_turn(
         device=device, preroll_discard=preroll_discard,
@@ -914,6 +990,9 @@ class WakeArbiter:
         self._takeover_offsets: dict = {}
         self._takeover_echo_margin = DEFAULT_ECHO_MARGIN_DB
         self._takeover_log: str | None = None
+        # HV-495: when the turn was granted, and every claim made for it.
+        self._granted_at = 0.0
+        self._utterance: list = []
 
     def claim(self, device_id: str, window_s: float,
               heard_at: float | None = None, slack_s: float = 0.0) -> str:
@@ -944,6 +1023,7 @@ class WakeArbiter:
         # already answered). Re-arm from this claim.
         self._winner = device_id
         self._heard_at = heard
+        self._granted_claim = None
         return device_id
 
     async def contest(self, device_id: str, window_s: float,
@@ -973,7 +1053,8 @@ class WakeArbiter:
                       early_min_snr_db: float = DEFAULT_EARLY_MIN_SNR_DB,
                       takeover: bool = True,
                       takeover_max_s: float = DEFAULT_TAKEOVER_MAX_S,
-                      takeover_margin_db: float = DEFAULT_TAKEOVER_MARGIN_DB) -> str:
+                      takeover_margin_db: float = DEFAULT_TAKEOVER_MARGIN_DB,
+                      same_utterance_s: float = 0.0, revoke=None) -> str:
         """
         claim(), held so that every Echo that heard the utterance is counted
         and `pick()` chooses the loudest, or failing a usable level the one
@@ -1001,17 +1082,17 @@ class WakeArbiter:
             peak, now, playback_ref, external_playing, room, leo_self, barge_score)
         if self._contest is not None:
             opened, entries, decided = self._contest
-            if abs(heard - opened) < window_s:
+            if (abs(heard - opened) < window_s
+                    or self._joins(fresh, entries, mode, same_utterance_s)):
                 entries.append(fresh)
                 return await asyncio.shield(decided)
 
         # No contest to join. A granted winner still holds this utterance.
-        if (self._winner is not None and self._winner != device_id
-                and abs(heard - self._heard_at) < window_s
-                and now - self._heard_at < window_s + max(0.0, slack_s)):
-            return self._late_claim(
-                fresh, window_s, mode, offsets, echo_margin_db, log_path,
-                cap_s, takeover_margin_db)
+        won = self._after_grant(
+            fresh, window_s, slack_s, mode, offsets, echo_margin_db, log_path,
+            cap_s, takeover_margin_db, takeover, same_utterance_s, revoke)
+        if won is not None:
+            return won
 
         entries = [fresh]
         decided: asyncio.Future = loop.create_future()
@@ -1063,6 +1144,8 @@ class WakeArbiter:
                 self._winner, self._heard_at = None, 0.0
             else:
                 self._winner, self._heard_at = winner, won.heard
+            self._granted_claim = won
+            self._granted_at, self._utterance = loop.time(), list(entries)
             self._seq += 1
             if mode in ("nearest", "shadow"):
                 why = near_why if mode == "nearest" else (
@@ -1130,36 +1213,103 @@ class WakeArbiter:
         if event is not None and not event.is_set():
             event.set()
 
+    def _after_grant(self, fresh: Claim, window_s: float, slack_s: float,
+                     mode: str, offsets, echo_margin_db: float,
+                     log_path: str | None, cap_s: float | None, margin: float,
+                     takeover: bool, same_s: float, revoke) -> str | None:
+        """Who has the turn `fresh` is a copy of; None when it is not a copy.
+
+        `same_s` is contest()'s `same_utterance_s`, the arrival window (0 is
+        off). `revoke(winner, to)` stops the earlier winner's turn and returns
+        what it stopped, or "" when that turn has begun its reply.
+        """
+        held = (self._winner is not None and self._winner != fresh.device_id
+                and abs(fresh.heard - self._heard_at) < window_s
+                and fresh.arrived - self._heard_at < window_s + max(0.0, slack_s))
+        same = self._same_utterance(fresh, mode, same_s)
+        if not held and not same:
+            return None
+        return self._late_claim(
+            fresh, window_s, mode, offsets, echo_margin_db, log_path, cap_s,
+            margin, held, same and takeover, revoke)
+
+    @staticmethod
+    def _joins(fresh: Claim, entries: list, mode: str, same_s: float) -> bool:
+        """Another Dot's copy, by arrival, of the contest still open (HV-495)."""
+        opener = entries[0]
+        return (mode == "nearest" and same_s > 0 and fresh.barge_score is None
+                and fresh.arrived - opener.arrived <= same_s
+                and all(c.device_id != fresh.device_id and c.barge_score is None
+                        for c in entries))
+
+    def _same_utterance(self, fresh: Claim, mode: str, same_s: float) -> bool:
+        """Another Dot's copy, by arrival, of the turn just granted (HV-495)."""
+        granted = self._granted_claim
+        return (mode == "nearest" and same_s > 0 and fresh.barge_score is None
+                and self._contest is None
+                and granted is not None and granted.barge_score is None
+                and granted.device_id == self._winner
+                and granted.device_id != fresh.device_id
+                and fresh.arrived - self._granted_at <= same_s)
+
     def _late_claim(self, fresh: Claim, window_s: float, mode: str,
                     offsets, echo_margin_db: float, log_path: str | None,
-                    cap_s: float | None, margin: float) -> str:
-        """A claim after the grant. A much clearer one can still take the turn."""
+                    cap_s: float | None, margin: float, held: bool = True,
+                    may_revoke: bool = False, revoke=None) -> str | None:
+        """A claim after the grant. A much clearer one can still take the turn.
+
+        None: clearly louder, heard outside the window, and the winner is
+        already replying. It gets its own contest, as before HV-495: that
+        reply is never cut, and a louder claim is never swallowed.
+        """
+        others, self._utterance = self._utterance, [*self._utterance, fresh]
         basis = self._accept_takeover(
             fresh, cap_s, window_s, margin, offsets, echo_margin_db)
+        reason, stopped = "takeover", "before_grant"
+        if not basis and may_revoke:
+            basis = late_takeover_basis(
+                fresh, self._granted_claim, others, offsets or {}, margin,
+                echo_margin_db)
+            if basis:
+                reason = "late_takeover"
+                event = self._takeover_event
+                # While the grant is still held nobody has been told: the
+                # event below hands it over and there is no turn to stop.
+                if event is None or event.is_set():
+                    stopped = revoke(self._winner, fresh.device_id) if revoke else ""
+                if not stopped:
+                    self._log_late(fresh, window_s, mode, offsets, echo_margin_db,
+                                   log_path, "late_reply_started")
+                    return self._winner if held else None
         if basis:
             self._seq += 1
             both = [c for c in (self._granted_claim, fresh) if c is not None]
             record = decision_record(
-                self._seq, both, fresh.device_id, "takeover",
+                self._seq, both, fresh.device_id, reason,
                 self._first_heard, fresh.arrived or fresh.heard,
                 0.0, 0.0, cap_s, fresh.arrived or fresh.heard,
-                offsets, echo_margin_db, early_exit=False, close_reason="takeover")
+                offsets, echo_margin_db, early_exit=False, close_reason=reason)
             record["replaced"] = self._winner
             record["takeover_from"] = self._winner
             record["takeover_basis"] = basis
             record["ceded"] = self._winner
+            if reason == "late_takeover":
+                record["stopped"] = stopped
+                record["since_grant_s"] = fresh.arrived - self._granted_at
             self.last_record = record
-            self.last_why = "takeover"
+            self.last_why = reason
             append_decision(record, log_path or self._takeover_log)
             self._takeover_claim = fresh
             self._winner = fresh.device_id
             self._heard_at = fresh.heard
+            self._granted_claim, self._granted_at = fresh, fresh.arrived
             event = self._takeover_event
             if event is not None and not event.is_set():
                 event.set()
             return fresh.device_id
         if mode in ("nearest", "shadow"):
-            self._log_late(fresh, window_s, mode, offsets, echo_margin_db, log_path)
+            self._log_late(fresh, window_s, mode, offsets, echo_margin_db, log_path,
+                           "late_loser" if held else "late_far_copy")
         return self._winner
 
     def _accept_takeover(self, fresh: Claim, cap_s, window_s, margin,
@@ -1167,7 +1317,7 @@ class WakeArbiter:
         """The takeover basis (`snr`, `level`, `score`), or None to keep the grant."""
         if not self._takeover_on or self._pipeline_started:
             return None
-        if self._takeover_event is None:
+        if self._takeover_event is None or self._takeover_event.is_set():
             return None
         span = cap_s if cap_s is not None else window_s
         if abs(fresh.heard - self._first_heard) > span:
@@ -1214,15 +1364,22 @@ class WakeArbiter:
         }
 
     def _log_late(self, claim: Claim, window_s: float, mode: str,
-                  offsets, echo_margin_db: float, log_path: str | None) -> None:
+                  offsets, echo_margin_db: float, log_path: str | None,
+                  reason: str = "late_loser") -> None:
         self._seq += 1
         record = decision_record(
-            self._seq, [claim], self._winner, "late_loser",
+            self._seq, [claim], self._winner, reason,
             self._heard_at, claim.arrived or claim.heard,
             0.0, 0.0, None, claim.arrived or claim.heard,
             offsets, echo_margin_db)
         record["window_s"] = window_s
         record["mode"] = mode
+        if reason != "late_loser":
+            granted = self._granted_claim
+            record["against"] = {
+                "serial": granted.device_id, "level": granted.level,
+                "snr": _snr(granted)}
+            record["since_grant_s"] = claim.arrived - self._granted_at
         self.last_record = record
         append_decision(record, log_path)
 
@@ -1235,3 +1392,4 @@ class WakeArbiter:
         if self._winner == device_id:
             self._winner = None
             self._heard_at = 0.0
+            self._granted_claim = None
